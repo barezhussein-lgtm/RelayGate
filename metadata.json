@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix RelayGate Zero Config",
+  "description": "Hotspot VPN proxy gateway with HTTPS, SOCKS5, PAC auto-config, and Private DNS-over-HTTPS (DoH) routing for connected local network devices.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

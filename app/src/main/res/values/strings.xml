@@ -1,0 +1,187 @@
+<resources>
+    <string name="app_name">RelayGate</string>
+    <string name="app_subtitle">VPN Hotspot Proxy &amp; DoH Gateway</string>
+
+    <!-- Navigation -->
+    <string name="nav_gateway">Gateway</string>
+    <string name="nav_clients">Monitor</string>
+    <string name="nav_dns">Audit</string>
+    <string name="nav_config">Config</string>
+    <string name="nav_guide">Guide</string>
+    <string name="section_device_bandwidth">Real-Time Throughput Monitor</string>
+
+    <!-- Gateway Status -->
+    <string name="status_online">GATEWAY ACTIVE</string>
+    <string name="status_starting">STARTING…</string>
+    <string name="status_standby">STANDBY</string>
+    <string name="status_error">ERROR</string>
+
+    <string name="action_start_gateway">Start Gateway</string>
+    <string name="action_stop_gateway">Stop Gateway</string>
+    <string name="action_open_hotspot">Hotspot Settings</string>
+    <string name="action_open_vpn">VPN Settings</string>
+    <string name="action_test_tunnel">Run Diagnostics</string>
+    <string name="action_share_config">Share Config</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied to clipboard</string>
+
+    <!-- Notification -->
+    <string name="notif_channel_name">RelayGate Proxy Service</string>
+    <string name="notif_channel_desc">Keeps HTTP/HTTPS, SOCKS5, and Private DNS-over-HTTPS proxy servers running for hotspot devices.</string>
+    <string name="notif_title_running">RelayGate Gateway Active</string>
+    <string name="notif_action_stop">Stop</string>
+
+    <!-- Sections -->
+    <string name="section_protocols">Active Protocol Bridges</string>
+    <string name="section_telemetry">Live Tunnel Telemetry</string>
+    <string name="section_connected_clients">Connected Client Devices</string>
+    <string name="section_client_setup">Seamless Client Setup</string>
+    <string name="section_doh_resolver">Private DNS-over-HTTPS (DoH)</string>
+    <string name="section_traffic_feed">Live Traffic &amp; DNS Feed</string>
+    <string name="section_network_binding">Network Interface Binding</string>
+    <string name="section_ports">Service Ports</string>
+    <string name="section_routing_security">Routing &amp; Privacy</string>
+    <string name="section_domain_routing">Domain Routing Rules</string>
+    <string name="section_access_control">IP &amp; MAC Access Control</string>
+    <string name="section_audit_vault">Secure Local Audit Vault</string>
+    <string name="section_volume_trends">Data Volume Trends</string>
+    <string name="section_speed_qos">Speed &amp; Multi-Device QoS</string>
+    <string name="section_network_discovery">LAN Auto-Discovery</string>
+    <string name="action_scan_network">Scan Now</string>
+    <string name="section_appearance">Appearance</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_gateway_banner">RelayGate encrypted network topology backdrop</string>
+    <string name="cd_power_toggle">Toggle RelayGate proxy gateway</string>
+    <string name="cd_copy_endpoint">Copy endpoint address</string>
+    <string name="cd_refresh_interfaces">Refresh detected network interfaces</string>
+    <string name="cd_clear_logs">Clear live traffic logs</string>
+    <string name="cd_bind_mac">Bind hardware MAC address to client IP</string>
+    <string name="cd_verify_audit_chain">Verify audit log hash chain integrity</string>
+    <string name="cd_export_audit">Export decrypted audit report</string>
+    <string name="cd_purge_audit">Purge local audit vault</string>
+    <string name="cd_speed_test">Run hotspot gateway speed test</string>
+    <string name="cd_memory_health">Inspect RAM and engine memory health</string>
+    <string name="cd_battery_protection">Background battery optimization settings</string>
+    <string name="cd_qos_engine">Multi-device speed and fair QoS engine</string>
+    <string name="cd_network_scanner">Background local network device scanner</string>
+    <string name="cd_signal_strength">Estimated device signal strength</string>
+    <string name="cd_zero_config_hotspot">Zero-Config automatic hotspot self-connect bridge</string>
+    <string name="cd_setup_qr_code">Scannable QR code for RelayGate hotspot auto-config portal</string>
+    <string name="cd_wifi_join_qr_code">Scannable QR code to join RelayGate Wi-Fi Direct hotspot</string>
+    <string name="cd_wifi_direct_toggle">Toggle built-in Wi-Fi Direct hotspot access point</string>
+    <string name="cd_client_vpn_toggle">Connect or disconnect RelayGate Client Mode VPN tunnel</string>
+    <string name="cd_toggle_passphrase_visibility">Show or hide Wi-Fi Direct passphrase</string>
+    <string name="zero_config_title">Zero-Config Hotspot</string>
+    <string name="zero_config_sheet_title">Auto-Connect &amp; Device Setup</string>
+    <string name="wifi_direct_title">Built-In Wi-Fi Direct Hotspot</string>
+    <string name="role_host_gateway">Host Gateway</string>
+    <string name="role_client_mode">Client Mode</string>
+    <string name="notif_client_channel_name">RelayGate Client Tunnel</string>
+    <string name="notif_client_channel_desc">Routes this Android device through your RelayGate Host phone over Wi-Fi.</string>
+    <string name="notif_client_title_running">RelayGate Client Tunnel Active</string>
+
+    <!-- Local Proxy Diagnostic Health Monitor -->
+    <string name="proxy_health_monitor_title">Local Proxy Health Monitor</string>
+    <string name="proxy_health_auto_badge">AUTO • %1$ds</string>
+    <string name="proxy_health_ping_history_label">RECENT PINGS</string>
+    <string name="cd_proxy_health_monitor">Automatic local proxy port health monitor status</string>
+    <string name="cd_proxy_health_sparkline">Recent local proxy ping latency chart</string>
+
+    <!-- Non-Root Zero-Config Diagnostics & Fail-Open VPN Watchdog -->
+    <string name="vpn_fail_open_warning_title">Phone VPN Disconnected</string>
+    <string name="action_recheck_vpn">Re-Check VPN</string>
+    <string name="action_open_vpn_settings">VPN Settings</string>
+    <string name="cd_vpn_warning_banner">Phone VPN disconnected warning banner</string>
+    <string name="zero_config_diag_title">ONE-TAP VPN HOTSPOT DIAGNOSTICS</string>
+    <string name="action_run_one_tap_diagnostics">Run One-Tap Diagnostics</string>
+    <string name="action_running_diagnostics">Running 6-Stage Check…</string>
+    <string name="action_quick_diagnose">Diagnose</string>
+
+    <!-- Upstream VPN Chaining & Custom Wi-Fi Direct Identity -->
+    <string name="section_upstream_vpn_proxy">Upstream VPN Proxy Ports</string>
+    <string name="section_wifi_direct_identity">Wi-Fi Direct Name &amp; Password</string>
+    <string name="cd_edit_wifi_direct_credentials">Edit Wi-Fi Direct network name and password</string>
+
+    <!-- Client Mode 1 / 2 / 3 Port Selection -->
+    <string name="section_client_routing_ports">Client Routing Ports</string>
+    <string name="client_ports_one">1 Port</string>
+    <string name="client_ports_two">2 Ports</string>
+    <string name="client_ports_all_three">All 3</string>
+    <string name="cd_client_port_toggle">Toggle Client Mode port routing channel</string>
+
+    <!-- Client Mode VPN Data Handling & Optimization -->
+    <string name="section_client_live_telemetry">Live Tunnel Speed &amp; Data</string>
+    <string name="section_client_data_handling">VPN Data &amp; Leak Protection</string>
+    <string name="section_client_split_tunnel">Per-App Split Tunneling</string>
+    <string name="action_flush_client_dns">Flush DNS</string>
+    <string name="action_reset_client_stats">Reset Stats</string>
+    <string name="action_manage_split_apps">Choose Apps</string>
+    <string name="action_android_always_on_vpn">Always-On VPN &amp; Kill-Switch</string>
+    <string name="cd_client_flush_dns">Flush Client Mode local DNS cache</string>
+    <string name="cd_client_reset_stats">Reset Client Mode session byte and packet counters</string>
+    <string name="cd_client_split_tunnel_picker">Choose apps for Client Mode per-app split tunneling</string>
+    <string name="cd_client_always_on_vpn">Open Android VPN settings for Always-On VPN and Block connections without VPN</string>
+
+    <!-- Real-Time Throughput Monitor & Feature Guide -->
+    <string name="guide_title">Feature Guide</string>
+    <string name="guide_subtitle">Everything RelayGate does — explained clearly for Host &amp; Client phones.</string>
+    <string name="guide_search_placeholder">Search features, MTU, QoS, DoH…</string>
+    <string name="cd_open_guide">Open RelayGate Feature Guide</string>
+    <string name="cd_close_guide">Return from Feature Guide</string>
+    <string name="cd_throughput_chart_area">Live multi-device area throughput chart</string>
+    <string name="cd_throughput_chart_bars">Per-device stacked data usage bar chart</string>
+    <string name="cd_throughput_chart_donut">Per-device data usage share donut chart</string>
+
+    <!-- Secure DoH Provider Management -->
+    <string name="doh_manager_title">DoH Providers</string>
+    <string name="doh_manager_subtitle">Encrypt DNS over HTTPS/2 and toggle between privacy-first resolvers or your own RFC 8484 endpoints.</string>
+    <string name="action_manage_doh_providers">Manage Providers</string>
+    <string name="action_add_doh_provider">Add Provider</string>
+    <string name="action_benchmark_doh">Benchmark All</string>
+    <string name="action_test_doh_endpoint">Test Endpoint</string>
+    <string name="cd_doh_manager_back">Navigate back from DoH Provider Management</string>
+    <string name="cd_add_custom_doh">Add a custom DNS-over-HTTPS provider</string>
+    <string name="cd_delete_custom_doh">Remove custom DNS-over-HTTPS provider</string>
+    <string name="cd_test_doh_provider">Test DNS-over-HTTPS provider latency and response</string>
+
+    <!-- Zero-Net Config & Manual Isolation -->
+    <string name="section_zero_net_config">Zero-Net Config &amp; Isolation</string>
+    <string name="cd_zero_net_auto_detect">Zero-Config Auto-Detect and LAN Beacon</string>
+    <string name="cd_zero_net_wpad_mdns">WPAD and mDNS LAN Auto-Discovery</string>
+    <string name="cd_zero_net_local_proxy_monitor">Local Proxy Health Monitor</string>
+    <string name="cd_zero_net_loopback_isolation">Loopback and Self-Proxy Isolation</string>
+
+    <!-- Lean Proxy Mode & Optional Modules -->
+    <string name="section_optional_addons">Optional Engines &amp; Add-Ons</string>
+    <string name="section_audit_logging">Encrypted Audit Vault Logging</string>
+    <string name="action_reset_optional_modules">Turn All Optional OFF</string>
+    <string name="cd_audit_logging_toggle">Toggle encrypted local audit vault logging</string>
+
+    <!-- Manual Auto Tuning & Optimization Permissions -->
+    <string name="section_auto_tuning">Auto Tuning Engine</string>
+    <string name="action_optimize_now">Optimize Now</string>
+    <string name="action_grant_all_tuning">Grant All</string>
+    <string name="cd_auto_tuning_toggle">Toggle automatic best-effort speed and stability tuning</string>
+    <string name="cd_auto_tuning_permission">Toggle internal Auto Tuning modification permission</string>
+
+    <!-- Service Optimization Add-Ons -->
+    <string name="section_doh_backup_failover">Pinned Backup DoH Failover</string>
+    <string name="cd_doh_backup_failover">Toggle pinned backup DNS-over-HTTPS failover resolver</string>
+    <string name="section_idle_standby">Idle Gateway Auto-Standby</string>
+    <string name="cd_idle_standby">Toggle automatic idle gateway standby timeout</string>
+    <string name="quick_tile_title">Role-Aware Quick Settings Tile</string>
+
+    <!-- Appearance, Material You & AMOLED -->
+    <string name="cd_open_appearance">Open theme and Material You appearance settings</string>
+    <string name="appearance_sheet_title">Theme &amp; Material You</string>
+    <string name="material_you_title">Material You Dynamic Color</string>
+    <string name="material_you_desc_supported">Adapts accents and surfaces to your Android wallpaper palette.</string>
+    <string name="material_you_desc_unsupported">Requires Android 12+ — using signature RelayGate palette.</string>
+    <string name="amoled_system_dark_title">AMOLED Pitch-Black in System Dark</string>
+    <string name="amoled_system_dark_desc">Uses pure #000000 surfaces whenever your device uses System Dark theme.</string>
+    <string name="refresh_rate_title">Display Refresh Rate &amp; ARR</string>
+    <string name="refresh_rate_desc_arr">Adaptive Refresh Rate scales seamlessly up to 90–165 Hz on touch and saves battery while idle.</string>
+    <string name="refresh_rate_desc_fixed">Requests a steady high-Hz display mode when supported by your screen panel.</string>
+    <string name="cd_copied">Copied to clipboard</string>
+</resources>

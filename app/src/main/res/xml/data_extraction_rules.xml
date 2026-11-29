@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <!-- Keep local encrypted audit vault strictly on-device -->
+        <exclude domain="database" path="relaygate_audit_vault.db" />
+        <exclude domain="database" path="relaygate_audit_vault.db-wal" />
+        <exclude domain="database" path="relaygate_audit_vault.db-shm" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="database" path="relaygate_audit_vault.db" />
+        <exclude domain="database" path="relaygate_audit_vault.db-wal" />
+        <exclude domain="database" path="relaygate_audit_vault.db-shm" />
+    </device-transfer>
+</data-extraction-rules>

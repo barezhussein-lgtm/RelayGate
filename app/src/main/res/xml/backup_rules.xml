@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude local encrypted audit vault database from cloud backups -->
+    <exclude domain="database" path="relaygate_audit_vault.db" />
+    <exclude domain="database" path="relaygate_audit_vault.db-wal" />
+    <exclude domain="database" path="relaygate_audit_vault.db-shm" />
+</full-backup-content>
