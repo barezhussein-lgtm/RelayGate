@@ -226,6 +226,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     private val _serviceReachabilityState = MutableStateFlow(ServiceReachabilityState())
     val serviceReachabilityState: StateFlow<ServiceReachabilityState> = _serviceReachabilityState.asStateFlow()
     private var serviceReachabilityJob: Job? = null
+    private var hostScanJob: Job? = null
 
     private val _proxyHealthState = MutableStateFlow(LocalProxyHealthState())
     val proxyHealthState: StateFlow<LocalProxyHealthState> = _proxyHealthState.asStateFlow()
@@ -891,26 +892,36 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun scanForRelayHosts() {
+        if (hostScanJob?.isActive == true) return
         val ctx = getApplication<Application>().applicationContext
-        viewModelScope.launch {
+        hostScanJob = viewModelScope.launch {
             val prevHosts = ClientProxyVpnService.state.value.discoveredHosts
             ClientProxyVpnService.updateDiscoveredHosts(
                 hosts = prevHosts,
                 isScanning = true,
                 statusDetail = "Scanning Wi-Fi Direct & hotspot gateway for RelayGate Host…"
             )
-            val cfg = repo.configFlow.first()
-            val found = RelayHostDiscovery.discoverHosts(
-                context = ctx,
-                lastSavedHostIp = cfg.lastClientHostIp,
-                defaultHttpPort = cfg.lastClientHttpPort,
-                defaultSocksPort = cfg.lastClientSocksPort,
-                defaultDnsPort = cfg.lastClientDnsPort
-            )
-            ClientProxyVpnService.updateDiscoveredHosts(
-                hosts = found,
-                isScanning = false
-            )
+            var found: List<DiscoveredRelayHost> = prevHosts
+            try {
+                val cfg = repo.configFlow.first()
+                found = RelayHostDiscovery.discoverHosts(
+                    context = ctx,
+                    lastSavedHostIp = cfg.lastClientHostIp,
+                    defaultHttpPort = cfg.lastClientHttpPort,
+                    defaultSocksPort = cfg.lastClientSocksPort,
+                    defaultDnsPort = cfg.lastClientDnsPort,
+                    protectSocket = ClientProxyVpnService::protectControlSocket,
+                    protectDatagram = ClientProxyVpnService::protectControlDatagram
+                )
+            } finally {
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    ClientProxyVpnService.updateDiscoveredHosts(
+                        hosts = found,
+                        isScanning = false
+                    )
+                    ClientProxyVpnService.notifyHostsRefreshed(found)
+                }
+            }
         }
     }
 
@@ -1199,7 +1210,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 fallbackSocksPort = safeSocks,
                 fallbackDnsPort = safeDns,
                 source = HostDiscoverySource.MANUAL,
-                allowLoopback = false
+                allowLoopback = false,
+                protectSocket = ClientProxyVpnService::protectControlSocket
             )
             if (verified != null) {
                 ClientProxyVpnService.selectHost(verified)
@@ -1211,6 +1223,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                         lastClientDnsPort = verified.dnsPort
                     )
                 }
+                ClientProxyVpnService.notifyHostsRefreshed(listOf(verified))
                 onResult("Verified RelayGate Host ${ports.endpointSummary(verified)} (${verified.latencyMs}ms)")
             } else {
                 // Allow selecting even if /status probe timed out (e.g. HTTP port disabled on Host or strict firewall)
@@ -1230,6 +1243,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                         lastClientDnsPort = manualHost.dnsPort
                     )
                 }
+                ClientProxyVpnService.notifyHostsRefreshed(listOf(manualHost))
                 if (ports.useHttp) {
                     onResult("Host $cleanIp:$safeHttp didn't reply to /status yet — verify Host Gateway is RUNNING.")
                 } else {

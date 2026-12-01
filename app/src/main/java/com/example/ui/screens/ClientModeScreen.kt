@@ -47,16 +47,16 @@ import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Https
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
-import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -180,6 +180,15 @@ fun ClientModeDashboard(
     var manualHttpPort by remember(lastSavedHttpPort) { mutableStateOf(lastSavedHttpPort.toString()) }
     var manualSocksPort by remember(lastSavedSocksPort) { mutableStateOf(lastSavedSocksPort.toString()) }
     var manualDnsPort by remember(lastSavedDnsPort) { mutableStateOf(lastSavedDnsPort.toString()) }
+    val compatibilityWarning = remember(activeOrSelected, clientPortSelection) {
+        activeOrSelected?.compatibilityWarningFor(clientPortSelection)
+    }
+    val isBlockingCompatibilityIssue = remember(activeOrSelected, clientPortSelection) {
+        activeOrSelected?.hasBlockingIssueFor(clientPortSelection) == true
+    }
+    val onToggleConnectForSelected = remember(activeOrSelected, onToggleConnect) {
+        { onToggleConnect(activeOrSelected) }
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -209,7 +218,8 @@ fun ClientModeDashboard(
                     targetHost = activeOrSelected,
                     isConnected = isConnected,
                     isConnecting = isConnecting,
-                    onToggleConnect = { onToggleConnect(activeOrSelected) }
+                    onScanHosts = onScanHosts,
+                    onToggleConnect = onToggleConnectForSelected
                 )
             }
 
@@ -226,9 +236,8 @@ fun ClientModeDashboard(
             }
 
             // Host Compatibility Warning Banner (scoped dynamically to the selected 1 / 2 / 3 ports)
-            val compatibilityWarning = activeOrSelected?.compatibilityWarningFor(clientPortSelection)
             if (!compatibilityWarning.isNullOrBlank()) {
-                val isBlocking = activeOrSelected?.hasBlockingIssueFor(clientPortSelection) == true
+                val isBlocking = isBlockingCompatibilityIssue
                 item(key = "client_compat_warning", contentType = "banner") {
                     val semantic = RelayTheme.semanticColors
                     Surface(
@@ -329,31 +338,11 @@ fun ClientModeDashboard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     SectionHeader(title = "Discovered RelayGate Hosts")
-                    FilledTonalButton(
+                    ManualScanRefreshCircleButton(
+                        isScanning = clientState.isScanning,
                         onClick = onScanHosts,
-                        enabled = !clientState.isScanning,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("client_scan_hosts_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        if (clientState.isScanning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Radar,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (clientState.isScanning) "Scanning…" else "Scan Now")
-                    }
+                        modifier = Modifier.testTag("client_scan_hosts_button")
+                    )
                 }
             }
 
@@ -381,7 +370,7 @@ fun ClientModeDashboard(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "1. On your sharing Host phone, turn on your VPN app, start Wi-Fi Direct Hotspot (or System Hotspot), and tap Start Gateway.\n2. Join that Wi-Fi network on this device, then tap Scan Now.",
+                                text = "1. On your sharing Host phone, turn on your VPN app, start Wi-Fi Direct Hotspot (or System Hotspot), and tap Start Gateway.\n2. Join that Wi-Fi network on this device, then tap the refresh button to scan.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -396,12 +385,13 @@ fun ClientModeDashboard(
                 ) { idx ->
                     val host = clientState.discoveredHosts[idx]
                     val selected = activeOrSelected?.key == host.key
+                    val onSelectItem = remember(host, onSelectHost) { { onSelectHost(host) } }
                     DiscoveredHostCard(
                         host = host,
                         selectedPorts = clientPortSelection,
                         selected = selected,
                         connected = isConnected && clientState.activeHost?.key == host.key,
-                        onSelect = { onSelectHost(host) }
+                        onSelect = onSelectItem
                     )
                 }
             }
@@ -531,6 +521,8 @@ fun ClientModeDashboard(
                 ClientVpnDataHandlingCard(
                     settings = clientDataSettings,
                     isTunnelConnected = isConnected,
+                    isAlwaysOn = clientState.isAlwaysOn,
+                    isLockdownEnabled = clientState.isLockdownEnabled,
                     onSelectMtu = onSelectClientMtu,
                     onSelectDataLimitMb = onSelectClientDataLimitMb,
                     onToggleBlockIpv6 = onToggleClientBlockIpv6,
@@ -561,6 +553,7 @@ fun ClientModeDashboard(
                     mode = clientDataSettings.splitTunnelMode,
                     selectedPackages = clientDataSettings.splitTunnelPackages,
                     installedApps = installedApps,
+                    isLockdownEnabled = clientState.isLockdownEnabled,
                     onSelectMode = onSelectClientSplitMode,
                     onToggleAppPackage = onToggleClientSplitApp,
                     onClearAllPackages = onClearClientSplitApps,
@@ -832,6 +825,7 @@ private fun ClientPortChannelToggle(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ClientTunnelHeroCard(
     clientState: ClientTunnelState,
@@ -839,6 +833,7 @@ private fun ClientTunnelHeroCard(
     targetHost: DiscoveredRelayHost?,
     isConnected: Boolean,
     isConnecting: Boolean,
+    onScanHosts: () -> Unit,
     onToggleConnect: () -> Unit
 ) {
     val semantic = RelayTheme.semanticColors
@@ -900,6 +895,7 @@ private fun ClientTunnelHeroCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -920,13 +916,40 @@ private fun ClientTunnelHeroCard(
                                 MaterialTheme.colorScheme.secondary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
-                            }
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    ProtocolPill(
-                        label = effectivePorts.countBadge,
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (clientState.isAlwaysOn) {
+                            ProtocolPill(
+                                label = stringResource(R.string.badge_always_on),
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        if (clientState.isLockdownEnabled) {
+                            ProtocolPill(
+                                label = stringResource(R.string.badge_lockdown),
+                                containerColor = semantic.warningContainer,
+                                contentColor = semantic.onWarningContainer
+                            )
+                        }
+                        ProtocolPill(
+                            label = effectivePorts.countBadge,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    ManualScanRefreshCircleButton(
+                        isScanning = clientState.isScanning,
+                        onClick = onScanHosts,
+                        modifier = Modifier.testTag("client_hero_scan_refresh_button")
                     )
                 }
 
@@ -979,6 +1002,8 @@ private fun ClientTunnelHeroCard(
                         Text(
                             text = when {
                                 isConnected -> "Connected (${effectivePorts.activePortNames.joinToString(" + ")})"
+                                clientState.isWaitingForHost && clientState.isLockdownEnabled -> "Lockdown Active • Waiting for Host…"
+                                clientState.isWaitingForHost -> "Always-On Waiting for Host…"
                                 clientState.isReconnecting -> "Reconnecting (Attempt ${clientState.reconnectAttempts})…"
                                 isConnecting -> "Establishing Tunnel…"
                                 hasBlockingIssue -> "Adjust Host or Port Selection"
@@ -1252,3 +1277,52 @@ private fun DiscoveredHostCard(
         }
     }
 }
+
+@Composable
+private fun ManualScanRefreshCircleButton(
+    isScanning: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val borderColor by animateColorAsState(
+        targetValue = if (isScanning) {
+            MaterialTheme.colorScheme.secondary
+        } else {
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+        },
+        label = "manualScanCircleBorder"
+    )
+    IconButton(
+        onClick = onClick,
+        enabled = !isScanning,
+        modifier = modifier
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            border = BorderStroke(
+                width = if (isScanning) 1.5.dp else 1.dp,
+                color = borderColor
+            ),
+            modifier = Modifier.size(36.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                if (isScanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = stringResource(R.string.cd_client_manual_scan_refresh),
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+

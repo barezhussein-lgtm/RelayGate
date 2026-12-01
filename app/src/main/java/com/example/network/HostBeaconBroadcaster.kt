@@ -52,6 +52,11 @@ class HostBeaconBroadcaster(
     private var pulseJob: Job? = null
 
     @Volatile
+    private var cachedPayloadJson: String = ""
+    @Volatile
+    private var cachedPayloadBytes: ByteArray = ByteArray(0)
+
+    @Volatile
     var isRunning: Boolean = false
         private set
 
@@ -71,19 +76,19 @@ class HostBeaconBroadcaster(
         // 1. Responder loop: immediately answers any Client Mode UDP discovery probe
         listenerJob = scope.launch(ProxyConcurrencyPools.acceptorDispatcher) {
             val recvBuf = ByteArray(MAX_PACKET_BYTES)
+            val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
+            val replyPacket = DatagramPacket(ByteArray(0), 0)
             while (isActive && !socket.isClosed) {
                 try {
-                    val packet = DatagramPacket(recvBuf, recvBuf.size)
-                    socket.receive(packet)
-                    val msg = String(packet.data, 0, packet.length, Charsets.UTF_8).trim()
+                    recvPacket.setLength(recvBuf.size)
+                    socket.receive(recvPacket)
+                    if (recvPacket.length < PROBE_MAGIC.length) continue
+                    val msg = String(recvPacket.data, 0, recvPacket.length, Charsets.UTF_8).trim()
                     if (msg.startsWith(PROBE_MAGIC)) {
                         val replyBytes = currentPayloadBytes()
-                        val replyPacket = DatagramPacket(
-                            replyBytes,
-                            replyBytes.size,
-                            packet.address,
-                            packet.port
-                        )
+                        replyPacket.setData(replyBytes, 0, replyBytes.size)
+                        replyPacket.address = recvPacket.address
+                        replyPacket.port = recvPacket.port
                         runCatching { socket.send(replyPacket) }
                     }
                 } catch (_: Exception) {
@@ -116,22 +121,32 @@ class HostBeaconBroadcaster(
         val ip = preferredLanIpProvider()
         val vpn = isVpnActiveProvider()
         val (httpUp, socksUp, dnsUp) = bridgeRunningProvider()
-        return buildBeaconPayload(
+        val json = buildBeaconPayload(
             hostIp = ip,
             config = cfg,
             vpnActive = vpn,
             httpRunning = httpUp,
             socksRunning = socksUp,
             dnsRunning = dnsUp
-        ).toByteArray(Charsets.UTF_8)
+        )
+        if (json == cachedPayloadJson && cachedPayloadBytes.isNotEmpty()) {
+            return cachedPayloadBytes
+        }
+        val bytes = json.toByteArray(Charsets.UTF_8)
+        cachedPayloadJson = json
+        cachedPayloadBytes = bytes
+        return bytes
     }
 
     private fun broadcastPulse(socket: DatagramSocket) {
         val bytes = currentPayloadBytes()
         val targets = collectBroadcastAddresses()
+        val pkt = DatagramPacket(bytes, bytes.size)
+        pkt.port = BEACON_PORT
         for (addr in targets) {
             runCatching {
-                socket.send(DatagramPacket(bytes, bytes.size, addr, BEACON_PORT))
+                pkt.address = addr
+                socket.send(pkt)
             }
         }
     }

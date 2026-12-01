@@ -1071,6 +1071,15 @@ enum class ClientTunnelReloadMode {
     TUN_REBIND
 }
 
+enum class ClientVpnLaunchOrigin {
+    APP_CONNECT,
+    APP_HOT_RELOAD,
+    APP_DISCONNECT,
+    APP_FLUSH_DNS,
+    APP_RESET_STATS,
+    SYSTEM_ALWAYS_ON
+}
+
 @Immutable
 data class ClientVpnDataSettings(
     val mtu: Int = DEFAULT_MTU,
@@ -1159,6 +1168,29 @@ data class ClientVpnDataSettings(
             ClientSplitTunnelMode.INCLUDE_ONLY -> if (pkgs.isEmpty()) ClientSplitTunnelMode.OFF else ClientSplitTunnelMode.INCLUDE_ONLY
         }
     }
+
+    /**
+     * Resolves effective tunnel policy when Android System Always-On VPN or Lockdown
+     * ("Block connections without VPN") is active, without mutating saved user preferences.
+     */
+    fun resolveEffectiveForSystem(
+        isAlwaysOn: Boolean,
+        isLockdownEnabled: Boolean
+    ): ClientVpnDataSettings {
+        if (!isAlwaysOn && !isLockdownEnabled) return this
+        return if (isLockdownEnabled) {
+            copy(
+                bypassLan = false,
+                blockIpv6Leaks = true,
+                autoReconnect = true,
+                sessionDataLimitMb = 0,
+                splitTunnelMode = ClientSplitTunnelMode.OFF,
+                splitTunnelPackages = emptySet()
+            )
+        } else {
+            copy(autoReconnect = true)
+        }
+    }
 }
 
 enum class ClientTunnelStatus(val label: String) {
@@ -1202,6 +1234,10 @@ data class ClientTunnelState(
     val dataLimitReached: Boolean = false,
     val appliedSplitTunnelMode: ClientSplitTunnelMode = ClientSplitTunnelMode.OFF,
     val appliedSplitTunnelCount: Int = 0,
+    val isAlwaysOn: Boolean = false,
+    val isLockdownEnabled: Boolean = false,
+    val lockdownRulesEnforced: Boolean = false,
+    val isWaitingForHost: Boolean = false,
     val uptimeSeconds: Long = 0L,
     val statusDetail: String = "Join the Host phone's Wi-Fi Direct or Hotspot, then tap Connect.",
     val errorMessage: String? = null

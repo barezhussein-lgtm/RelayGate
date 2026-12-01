@@ -300,6 +300,8 @@ fun ClientLiveDataTelemetryCard(
 fun ClientVpnDataHandlingCard(
     settings: ClientVpnDataSettings,
     isTunnelConnected: Boolean,
+    isAlwaysOn: Boolean = false,
+    isLockdownEnabled: Boolean = false,
     onSelectMtu: (Int) -> Unit,
     onSelectDataLimitMb: (Int) -> Unit,
     onToggleBlockIpv6: (Boolean) -> Unit,
@@ -351,6 +353,60 @@ fun ClientVpnDataHandlingCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            AnimatedVisibility(visible = isLockdownEnabled || isAlwaysOn) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isLockdownEnabled) {
+                        RelayTheme.semanticColors.warningContainer
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(
+                            if (isLockdownEnabled) {
+                                "client_lockdown_data_notice"
+                            } else {
+                                "client_always_on_data_notice"
+                            }
+                        )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VpnLock,
+                            contentDescription = null,
+                            tint = if (isLockdownEnabled) {
+                                RelayTheme.semanticColors.onWarningContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondary
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isLockdownEnabled) {
+                                    R.string.lockdown_data_handling_notice
+                                } else {
+                                    R.string.always_on_active_notice
+                                }
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isLockdownEnabled) {
+                                RelayTheme.semanticColors.onWarningContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            }
+                        )
+                    }
                 }
             }
 
@@ -433,7 +489,8 @@ fun ClientVpnDataHandlingCard(
                 icon = Icons.Rounded.Shield,
                 title = "Strict IPv6 Leak Protection",
                 subtitle = "Captures and drops IPv6 inside TUN so dual-stack Wi-Fi never bypasses the IPv4 proxy.",
-                checked = settings.blockIpv6Leaks,
+                checked = if (isLockdownEnabled) true else settings.blockIpv6Leaks,
+                enabled = !isLockdownEnabled,
                 onCheckedChange = onToggleBlockIpv6,
                 testTag = "switch_client_ipv6_guard"
             )
@@ -441,7 +498,8 @@ fun ClientVpnDataHandlingCard(
                 icon = Icons.Rounded.Lan,
                 title = "Bypass Local LAN",
                 subtitle = "Keep local printers, routers & Chromecast reachable directly. Host IP is always excluded.",
-                checked = settings.bypassLan,
+                checked = if (isLockdownEnabled) false else settings.bypassLan,
+                enabled = !isLockdownEnabled,
                 onCheckedChange = onToggleBypassLan,
                 testTag = "switch_client_bypass_lan"
             )
@@ -449,7 +507,8 @@ fun ClientVpnDataHandlingCard(
                 icon = Icons.Rounded.AutoMode,
                 title = "Auto-Reconnect Watchdog",
                 subtitle = "Monitors Host RTT every 6s and automatically rebuilds the tunnel after Wi-Fi blips.",
-                checked = settings.autoReconnect,
+                checked = if (isAlwaysOn || isLockdownEnabled) true else settings.autoReconnect,
+                enabled = !(isAlwaysOn || isLockdownEnabled),
                 onCheckedChange = onToggleAutoReconnect,
                 testTag = "switch_client_auto_reconnect"
             )
@@ -502,6 +561,7 @@ fun ClientSplitTunnelingCard(
     mode: ClientSplitTunnelMode,
     selectedPackages: Set<String>,
     installedApps: List<InstalledAppEntry>,
+    isLockdownEnabled: Boolean = false,
     onSelectMode: (ClientSplitTunnelMode) -> Unit,
     onToggleAppPackage: (String) -> Unit,
     onClearAllPackages: () -> Unit,
@@ -548,22 +608,53 @@ fun ClientSplitTunnelingCard(
                     )
                 }
                 ProtocolPill(
-                    label = when (mode) {
-                        ClientSplitTunnelMode.OFF -> "ALL APPS"
-                        ClientSplitTunnelMode.EXCLUDE -> "${selectedPackages.size} EXCLUDED"
-                        ClientSplitTunnelMode.INCLUDE_ONLY -> "${selectedPackages.size} ONLY"
+                    label = when {
+                        isLockdownEnabled -> "LOCKDOWN • ALL"
+                        mode == ClientSplitTunnelMode.OFF -> "ALL APPS"
+                        mode == ClientSplitTunnelMode.EXCLUDE -> "${selectedPackages.size} EXCLUDED"
+                        else -> "${selectedPackages.size} ONLY"
                     },
-                    containerColor = if (mode == ClientSplitTunnelMode.OFF) {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
+                    containerColor = when {
+                        isLockdownEnabled -> RelayTheme.semanticColors.warningContainer
+                        mode == ClientSplitTunnelMode.OFF -> MaterialTheme.colorScheme.surfaceContainerHigh
+                        else -> MaterialTheme.colorScheme.secondaryContainer
                     },
-                    contentColor = if (mode == ClientSplitTunnelMode.OFF) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSecondaryContainer
+                    contentColor = when {
+                        isLockdownEnabled -> RelayTheme.semanticColors.onWarningContainer
+                        mode == ClientSplitTunnelMode.OFF -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSecondaryContainer
                     }
                 )
+            }
+
+            AnimatedVisibility(visible = isLockdownEnabled) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = RelayTheme.semanticColors.warningContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("client_lockdown_split_notice")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VpnLock,
+                            contentDescription = null,
+                            tint = RelayTheme.semanticColors.onWarningContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.lockdown_split_tunnel_notice),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = RelayTheme.semanticColors.onWarningContainer
+                        )
+                    }
+                }
             }
 
             Row(
@@ -932,6 +1023,7 @@ private fun ClientDataToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit,
     testTag: String
 ) {
@@ -940,7 +1032,7 @@ private fun ClientDataToggleRow(
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -959,7 +1051,11 @@ private fun ClientDataToggleRow(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
+                color = if (enabled) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f)
+                }
             )
             Text(
                 text = subtitle,
@@ -969,6 +1065,7 @@ private fun ClientDataToggleRow(
         }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(testTag),
             colors = SwitchDefaults.colors(

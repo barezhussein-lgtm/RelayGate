@@ -260,14 +260,34 @@ fun RelayGateApp(
         }
     }
 
-    val onClientToggleConnect: (DiscoveredRelayHost?) -> Unit = remember(viewModel, context, showSnackbar, clientVpnPermissionLauncher) {
+    val onOpenVpnSettings: () -> Unit = remember(context, showSnackbar) {
+        {
+            val opened = runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_VPN_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                )
+                true
+            }.getOrDefault(false)
+            if (!opened) {
+                showSnackbar("Open Android Settings -> Network & Internet -> VPN")
+            }
+        }
+    }
+
+    val onClientToggleConnect: (DiscoveredRelayHost?) -> Unit = remember(viewModel, context, showSnackbar, clientVpnPermissionLauncher, onOpenVpnSettings) {
         { targetHost ->
             val selectedPorts = viewModel.configState.value.clientPortSelection
             val clientState = viewModel.clientTunnelState.value
-            if (clientState.isConnected ||
+            val isActiveOrWaiting = clientState.isConnected ||
                 clientState.isReconnecting ||
+                clientState.isWaitingForHost ||
                 clientState.status == com.example.model.ClientTunnelStatus.CONNECTING
-            ) {
+            if (isActiveOrWaiting && clientState.isAlwaysOn) {
+                showSnackbar("Always-On VPN is controlled by Android Settings — disable Always-On there to disconnect.")
+                onOpenVpnSettings()
+            } else if (isActiveOrWaiting) {
                 viewModel.disconnectClientTunnel()
                 showSnackbar("Client Mode tunnel disconnected")
             } else if (targetHost == null) {
@@ -341,22 +361,6 @@ fun RelayGateApp(
             }
             if (!opened) {
                 showSnackbar("Open Android Settings -> Network & Internet -> Hotspot")
-            }
-        }
-    }
-
-    val onOpenVpnSettings: () -> Unit = remember(context, showSnackbar) {
-        {
-            val opened = runCatching {
-                context.startActivity(
-                    Intent(Settings.ACTION_VPN_SETTINGS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                )
-                true
-            }.getOrDefault(false)
-            if (!opened) {
-                showSnackbar("Open Android Settings -> Network & Internet -> VPN")
             }
         }
     }

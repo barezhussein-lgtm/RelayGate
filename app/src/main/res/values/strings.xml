@@ -122,6 +122,12 @@
     <string name="cd_client_reset_stats">Reset Client Mode session byte and packet counters</string>
     <string name="cd_client_split_tunnel_picker">Choose apps for Client Mode per-app split tunneling</string>
     <string name="cd_client_always_on_vpn">Open Android VPN settings for Always-On VPN and Block connections without VPN</string>
+    <string name="cd_client_manual_scan_refresh">Manual scan for RelayGate hosts</string>
+    <string name="badge_always_on">ALWAYS-ON</string>
+    <string name="badge_lockdown">LOCKDOWN</string>
+    <string name="lockdown_data_handling_notice">Android Lockdown (&quot;Block connections without VPN&quot;) is active. Full-tunnel routing and Auto-Reconnect are auto-enforced while LAN bypass and data-cap auto-disconnect are paused to keep apps reachable.</string>
+    <string name="lockdown_split_tunnel_notice">Lockdown Active: Android blocks apps excluded from the VPN, so RelayGate automatically routes All Apps while keeping your saved app selection for later.</string>
+    <string name="always_on_active_notice">System Always-On VPN is managing this tunnel across reboots and Wi-Fi changes.</string>
 
     <!-- Real-Time Throughput Monitor & Feature Guide -->
     <string name="guide_title">Feature Guide</string>

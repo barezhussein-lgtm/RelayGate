@@ -8,6 +8,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.ProxyInfo
 import android.net.VpnService
 import android.net.wifi.WifiManager
@@ -19,12 +23,14 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.data.GatewayPreferencesRepository
 import com.example.model.ClientPortSelection
 import com.example.model.ClientSplitTunnelMode
 import com.example.model.ClientTunnelReloadMode
 import com.example.model.ClientTunnelState
 import com.example.model.ClientTunnelStatus
 import com.example.model.ClientVpnDataSettings
+import com.example.model.ClientVpnLaunchOrigin
 import com.example.model.DiscoveredRelayHost
 import com.example.model.HostDiscoverySource
 import com.example.model.ThroughputSample
@@ -32,6 +38,7 @@ import com.example.network.BufferSizeClass
 import com.example.network.ProxyConcurrencyPools
 import com.example.network.ProxySecurityGuard
 import com.example.network.RelayBufferPool
+import com.example.network.RelayHostDiscovery
 import com.example.network.SocketRelayEngine
 import com.example.network.TunPacketRelay
 import kotlinx.coroutines.CoroutineScope
@@ -39,18 +46,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -58,6 +69,7 @@ import java.net.Socket
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -102,6 +114,7 @@ class ClientProxyVpnService : VpnService() {
         const val EXTRA_DATA_LIMIT_MB = "extra_data_limit_mb"
         const val EXTRA_SPLIT_MODE = "extra_split_mode"
         const val EXTRA_SPLIT_PACKAGES = "extra_split_packages"
+        const val EXTRA_APP_INITIATED = "extra_app_initiated"
 
         private const val CLIENT_CHANNEL_ID = "relaygate_client_vpn_channel"
         private const val CLIENT_NOTIFICATION_ID = 4109
@@ -142,6 +155,50 @@ class ClientProxyVpnService : VpnService() {
             }
         }
 
+        /**
+         * Computes battery-friendly retry delay for Always-On Standby & Auto-Reconnect loops.
+         * When no Wi-Fi or local LAN interface is active, waits 30s (woken immediately by
+         * [ConnectivityManager.NetworkCallback] as soon as Wi-Fi connects).
+         */
+        internal fun computeAlwaysOnBackoffMs(attempt: Int, hasWifiOrLan: Boolean): Long {
+            if (!hasWifiOrLan) return 30_000L
+            return when {
+                attempt <= 2 -> 2_000L
+                attempt <= 5 -> 3_500L
+                attempt <= 10 -> 7_500L
+                attempt <= 20 -> 15_000L
+                else -> 25_000L
+            }
+        }
+
+        @Volatile
+        private var activeServiceInstance: ClientProxyVpnService? = null
+
+        fun protectControlSocket(socket: Socket): Boolean =
+            activeServiceInstance?.protect(socket) ?: true
+
+        fun protectControlDatagram(socket: DatagramSocket): Boolean =
+            activeServiceInstance?.protect(socket) ?: true
+
+        internal fun classifyLaunchOrigin(
+            action: String?,
+            appInitiated: Boolean
+        ): ClientVpnLaunchOrigin = when {
+            action == ACTION_DISCONNECT && appInitiated -> ClientVpnLaunchOrigin.APP_DISCONNECT
+            action == ACTION_FLUSH_DNS_CACHE && appInitiated -> ClientVpnLaunchOrigin.APP_FLUSH_DNS
+            action == ACTION_RESET_STATS && appInitiated -> ClientVpnLaunchOrigin.APP_RESET_STATS
+            action == ACTION_HOT_RELOAD && appInitiated -> ClientVpnLaunchOrigin.APP_HOT_RELOAD
+            action == ACTION_CONNECT && appInitiated -> ClientVpnLaunchOrigin.APP_CONNECT
+            else -> ClientVpnLaunchOrigin.SYSTEM_ALWAYS_ON
+        }
+
+        fun notifyHostsRefreshed(hosts: List<DiscoveredRelayHost>) {
+            val svc = activeServiceInstance ?: return
+            if (_state.value.isWaitingForHost && hosts.isNotEmpty()) {
+                svc.alwaysOnWakeChannel.trySend(Unit)
+            }
+        }
+
         private val _state = MutableStateFlow(ClientTunnelState())
         val state: StateFlow<ClientTunnelState> = _state.asStateFlow()
 
@@ -154,35 +211,53 @@ class ClientProxyVpnService : VpnService() {
             val nextSelected = prev.selectedHost?.let { sel ->
                 hosts.firstOrNull { it.key == sel.key } ?: sel
             } ?: hosts.firstOrNull()
+            val nextActive = prev.activeHost?.let { active ->
+                hosts.firstOrNull { it.key == active.key } ?: active
+            }
 
             val keepLiveStatus = prev.status == ClientTunnelStatus.CONNECTED ||
                 prev.status == ClientTunnelStatus.CONNECTING ||
                 prev.status == ClientTunnelStatus.RECONNECTING
 
+            val nextStatus = if (keepLiveStatus) {
+                prev.status
+            } else if (isScanning) {
+                ClientTunnelStatus.DISCOVERING
+            } else {
+                ClientTunnelStatus.DISCONNECTED
+            }
+
+            val nextDetail = statusDetail ?: when {
+                prev.isConnected || prev.isReconnecting -> prev.statusDetail
+                isScanning -> "Scanning Wi-Fi Direct & hotspot gateway for RelayGate Host…"
+                hosts.isNotEmpty() -> "Found ${hosts.size} RelayGate Host${if (hosts.size == 1) "" else "s"} ready to connect."
+                else -> "Join the Host phone's Wi-Fi Direct or Hotspot, then tap the refresh button to scan."
+            }
+
+            if (prev.isScanning == isScanning &&
+                prev.status == nextStatus &&
+                prev.discoveredHosts == hosts &&
+                prev.selectedHost == nextSelected &&
+                prev.activeHost == nextActive &&
+                prev.statusDetail == nextDetail
+            ) {
+                return
+            }
+
             _state.value = prev.copy(
                 isScanning = isScanning,
-                status = if (keepLiveStatus) {
-                    prev.status
-                } else if (isScanning) {
-                    ClientTunnelStatus.DISCOVERING
-                } else {
-                    ClientTunnelStatus.DISCONNECTED
-                },
+                status = nextStatus,
                 discoveredHosts = hosts,
                 selectedHost = nextSelected,
-                statusDetail = statusDetail ?: when {
-                    prev.isConnected || prev.isReconnecting -> prev.statusDetail
-                    isScanning -> "Scanning Wi-Fi Direct & hotspot gateway for RelayGate Host…"
-                    hosts.isNotEmpty() -> "Found ${hosts.size} RelayGate Host${if (hosts.size == 1) "" else "s"} ready to connect."
-                    else -> "Join the Host phone's Wi-Fi Direct or Hotspot, then tap Scan."
-                }
+                activeHost = nextActive,
+                statusDetail = nextDetail
             )
         }
 
         fun selectHost(host: DiscoveredRelayHost) {
             val prev = _state.value
             val merged = if (prev.discoveredHosts.any { it.key == host.key }) {
-                prev.discoveredHosts
+                prev.discoveredHosts.map { if (it.key == host.key) host else it }
             } else {
                 listOf(host) + prev.discoveredHosts
             }
@@ -243,6 +318,7 @@ class ClientProxyVpnService : VpnService() {
             val safePorts = ports.normalizedOrDefault()
             return Intent(context, ClientProxyVpnService::class.java).apply {
                 action = actionName
+                putExtra(EXTRA_APP_INITIATED, true)
                 putExtra(EXTRA_HOST_IP, host.hostIp)
                 putExtra(EXTRA_HTTP_PORT, host.httpPort)
                 putExtra(EXTRA_SOCKS_PORT, host.socksPort)
@@ -267,6 +343,7 @@ class ClientProxyVpnService : VpnService() {
         fun stopTunnel(context: Context) {
             val intent = Intent(context, ClientProxyVpnService::class.java).apply {
                 action = ACTION_DISCONNECT
+                putExtra(EXTRA_APP_INITIATED, true)
             }
             runCatching {
                 context.startService(intent)
@@ -279,6 +356,7 @@ class ClientProxyVpnService : VpnService() {
             if (!_state.value.isConnected) return
             val intent = Intent(context, ClientProxyVpnService::class.java).apply {
                 action = ACTION_FLUSH_DNS_CACHE
+                putExtra(EXTRA_APP_INITIATED, true)
             }
             runCatching { context.startService(intent) }
         }
@@ -304,6 +382,7 @@ class ClientProxyVpnService : VpnService() {
             }
             val intent = Intent(context, ClientProxyVpnService::class.java).apply {
                 action = ACTION_RESET_STATS
+                putExtra(EXTRA_APP_INITIATED, true)
             }
             runCatching { context.startService(intent) }
         }
@@ -318,10 +397,22 @@ class ClientProxyVpnService : VpnService() {
     private var localProxyAcceptJob: Job? = null
     private val activeForwardJobs = ConcurrentHashMap.newKeySet<Job>()
     private val activeForwardSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeLoopbackStreams = AtomicInteger(0)
     private var relayJob: Job? = null
+    private var standbyDrainJob: Job? = null
     private var tickerJob: Job? = null
     private var reconnectJob: Job? = null
+    private var alwaysOnAcquireJob: Job? = null
+    private val alwaysOnWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var isForegroundActive = false
+
+    private val connectivityManager: ConnectivityManager? by lazy {
+        getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+    private val notificationManager: NotificationManager? by lazy {
+        getSystemService(NotificationManager::class.java)
+    }
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -345,28 +436,69 @@ class ClientProxyVpnService : VpnService() {
     @Volatile private var appliedPorts: ClientPortSelection? = null
     @Volatile private var appliedSettings: ClientVpnDataSettings? = null
     @Volatile private var liveSettings: ClientVpnDataSettings = ClientVpnDataSettings()
+    @Volatile private var systemAlwaysOnSticky: Boolean = false
     private val throughputWindow = ArrayDeque<ThroughputSample>(MAX_THROUGHPUT_HISTORY + 1)
 
     override fun onCreate() {
         super.onCreate()
+        activeServiceInstance = this
         createNotificationChannel()
     }
 
+    @Suppress("DEPRECATION")
+    private fun hasLocalLanOrWifiNetwork(): Boolean {
+        val cm = connectivityManager ?: return true
+        return runCatching {
+            cm.allNetworks.any { net ->
+                val caps = cm.getNetworkCapabilities(net) ?: return@any false
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            }
+        }.getOrDefault(true)
+    }
+
+    private fun readSystemAlwaysOnFlags(systemServiceIntent: Boolean = false): Pair<Boolean, Boolean> {
+        val (alwaysOnApi, lockdownApi) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { isAlwaysOn to isLockdownEnabled }.getOrDefault(false to false)
+        } else {
+            false to false
+        }
+        val effectiveAlwaysOn = alwaysOnApi || systemServiceIntent || systemAlwaysOnSticky || lockdownApi
+        return effectiveAlwaysOn to lockdownApi
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_DISCONNECT -> {
+        val origin = classifyLaunchOrigin(
+            action = intent?.action,
+            appInitiated = intent?.getBooleanExtra(EXTRA_APP_INITIATED, false) ?: false
+        )
+        when (origin) {
+            ClientVpnLaunchOrigin.APP_DISCONNECT -> {
+                val (alwaysOn, lockdown) = readSystemAlwaysOnFlags()
+                if (alwaysOn) {
+                    _state.value = _state.value.copy(
+                        isAlwaysOn = true,
+                        isLockdownEnabled = lockdown,
+                        lockdownRulesEnforced = lockdown,
+                        statusDetail = "Always-On VPN is controlled by Android Settings."
+                    )
+                    return START_STICKY
+                }
+                systemAlwaysOnSticky = false
+                alwaysOnAcquireJob?.cancel()
+                alwaysOnAcquireJob = null
                 reconnectJob?.cancel()
                 reconnectJob = null
                 tearDownTunnel()
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_FLUSH_DNS_CACHE -> {
+            ClientVpnLaunchOrigin.APP_FLUSH_DNS -> {
                 packetRelay?.flushDnsCache()
                 _state.value = _state.value.copy(dnsCacheEntries = 0)
                 return START_STICKY
             }
-            ACTION_RESET_STATS -> {
+            ClientVpnLaunchOrigin.APP_RESET_STATS -> {
                 resetCountersLocked()
                 _state.value = _state.value.copy(
                     tunnelBytesUp = 0L,
@@ -385,8 +517,9 @@ class ClientProxyVpnService : VpnService() {
                 )
                 return START_STICKY
             }
-            ACTION_CONNECT, ACTION_HOT_RELOAD -> {
-                val isHotReload = intent.action == ACTION_HOT_RELOAD
+            ClientVpnLaunchOrigin.APP_CONNECT, ClientVpnLaunchOrigin.APP_HOT_RELOAD -> {
+                val nonNullIntent = intent ?: return START_STICKY
+                val isHotReload = origin == ClientVpnLaunchOrigin.APP_HOT_RELOAD
                 if (isHotReload && tunInterface == null) {
                     return if (isForegroundActive) START_STICKY else {
                         stopSelf()
@@ -394,6 +527,8 @@ class ClientProxyVpnService : VpnService() {
                     }
                 }
                 if (!isHotReload) {
+                    alwaysOnAcquireJob?.cancel()
+                    alwaysOnAcquireJob = null
                     reconnectJob?.cancel()
                     reconnectJob = null
                     // Satisfy Android O+ startForegroundService() contract immediately before any early-return checks
@@ -404,28 +539,30 @@ class ClientProxyVpnService : VpnService() {
                     }
                 }
 
-                val hostIp = intent.getStringExtra(EXTRA_HOST_IP)?.trim().orEmpty()
-                val httpPort = intent.getIntExtra(EXTRA_HTTP_PORT, 8080)
-                val socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 1080)
-                val dnsPort = intent.getIntExtra(EXTRA_DNS_PORT, 5353)
-                val vpnActive = intent.getBooleanExtra(EXTRA_VPN_ACTIVE, false)
-                val dohProvider = intent.getStringExtra(EXTRA_DOH_PROVIDER).orEmpty().ifBlank { "DoH" }
+                val hostIp = nonNullIntent.getStringExtra(EXTRA_HOST_IP)?.trim().orEmpty()
+                val httpPort = nonNullIntent.getIntExtra(EXTRA_HTTP_PORT, 8080)
+                val socksPort = nonNullIntent.getIntExtra(EXTRA_SOCKS_PORT, 1080)
+                val dnsPort = nonNullIntent.getIntExtra(EXTRA_DNS_PORT, 5353)
+                val vpnActive = nonNullIntent.getBooleanExtra(EXTRA_VPN_ACTIVE, false)
+                val dohProvider = nonNullIntent.getStringExtra(EXTRA_DOH_PROVIDER).orEmpty().ifBlank { "DoH" }
                 val ports = ClientPortSelection(
-                    useHttp = intent.getBooleanExtra(EXTRA_USE_HTTP, true),
-                    useSocks = intent.getBooleanExtra(EXTRA_USE_SOCKS, true),
-                    useDns = intent.getBooleanExtra(EXTRA_USE_DNS, true)
+                    useHttp = nonNullIntent.getBooleanExtra(EXTRA_USE_HTTP, true),
+                    useSocks = nonNullIntent.getBooleanExtra(EXTRA_USE_SOCKS, true),
+                    useDns = nonNullIntent.getBooleanExtra(EXTRA_USE_DNS, true)
                 )
-                val settings = ClientVpnDataSettings(
-                    mtu = intent.getIntExtra(EXTRA_MTU, ClientVpnDataSettings.DEFAULT_MTU),
-                    bypassLan = intent.getBooleanExtra(EXTRA_BYPASS_LAN, true),
-                    blockIpv6Leaks = intent.getBooleanExtra(EXTRA_BLOCK_IPV6, true),
-                    autoReconnect = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true),
-                    quicFastFailover = intent.getBooleanExtra(EXTRA_QUIC_FAILOVER, true),
-                    meteredDataSaver = intent.getBooleanExtra(EXTRA_METERED_SAVER, false),
-                    sessionDataLimitMb = intent.getIntExtra(EXTRA_DATA_LIMIT_MB, 0),
-                    splitTunnelMode = ClientSplitTunnelMode.fromId(intent.getStringExtra(EXTRA_SPLIT_MODE)),
-                    splitTunnelPackages = intent.getStringArrayListExtra(EXTRA_SPLIT_PACKAGES)?.toSet().orEmpty()
+                val rawSettings = ClientVpnDataSettings(
+                    mtu = nonNullIntent.getIntExtra(EXTRA_MTU, ClientVpnDataSettings.DEFAULT_MTU),
+                    bypassLan = nonNullIntent.getBooleanExtra(EXTRA_BYPASS_LAN, true),
+                    blockIpv6Leaks = nonNullIntent.getBooleanExtra(EXTRA_BLOCK_IPV6, true),
+                    autoReconnect = nonNullIntent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true),
+                    quicFastFailover = nonNullIntent.getBooleanExtra(EXTRA_QUIC_FAILOVER, true),
+                    meteredDataSaver = nonNullIntent.getBooleanExtra(EXTRA_METERED_SAVER, false),
+                    sessionDataLimitMb = nonNullIntent.getIntExtra(EXTRA_DATA_LIMIT_MB, 0),
+                    splitTunnelMode = ClientSplitTunnelMode.fromId(nonNullIntent.getStringExtra(EXTRA_SPLIT_MODE)),
+                    splitTunnelPackages = nonNullIntent.getStringArrayListExtra(EXTRA_SPLIT_PACKAGES)?.toSet().orEmpty()
                 )
+                val (alwaysOn, lockdown) = readSystemAlwaysOnFlags()
+                val effectiveSettings = rawSettings.resolveEffectiveForSystem(alwaysOn, lockdown)
 
                 if (!ports.isValid) {
                     if (isHotReload) return START_STICKY
@@ -472,46 +609,301 @@ class ClientProxyVpnService : VpnService() {
                         prevPorts = appliedPorts,
                         newPorts = ports,
                         prevSettings = appliedSettings,
-                        newSettings = settings
+                        newSettings = effectiveSettings
                     )) {
                         ClientTunnelReloadMode.NONE -> return START_STICKY
                         ClientTunnelReloadMode.IN_PLACE -> {
                             synchronized(tunnelLock) {
                                 appliedHost = targetHost
                                 appliedPorts = ports
-                                appliedSettings = settings
-                                liveSettings = settings
-                                packetRelay?.setQuicFastFailover(settings.quicFastFailover)
+                                appliedSettings = effectiveSettings
+                                liveSettings = effectiveSettings
+                                packetRelay?.setQuicFastFailover(effectiveSettings.quicFastFailover)
                             }
                             _state.value = _state.value.copy(
-                                sessionDataLimitMb = settings.sessionDataLimitMb,
+                                isAlwaysOn = alwaysOn,
+                                isLockdownEnabled = lockdown,
+                                lockdownRulesEnforced = lockdown,
+                                sessionDataLimitMb = effectiveSettings.sessionDataLimitMb,
                                 statusDetail = "Hot-reloaded settings (zero dropped sockets) -> ${ports.endpointSummary(targetHost)}"
                             )
                             return START_STICKY
                         }
                         ClientTunnelReloadMode.TUN_REBIND -> {
-                            establishTunnel(targetHost, ports, settings, isReconnect = true)
+                            establishTunnel(targetHost, ports, rawSettings, isReconnect = true)
                             return START_STICKY
                         }
                     }
                 } else {
-                    establishTunnel(targetHost, ports, settings, isReconnect = false)
+                    establishTunnel(targetHost, ports, rawSettings, isReconnect = false)
                     return START_STICKY
                 }
             }
-            else -> {
-                stopSelf()
-                return START_NOT_STICKY
+            ClientVpnLaunchOrigin.SYSTEM_ALWAYS_ON -> {
+                val isServiceInterface = intent?.action == SERVICE_INTERFACE
+                if (isServiceInterface) {
+                    systemAlwaysOnSticky = true
+                }
+                val (alwaysOn, lockdown) = readSystemAlwaysOnFlags(systemServiceIntent = isServiceInterface)
+                if (!isForegroundActive && !startForegroundNotification(
+                        if (lockdown) "Always-On Lockdown active — locating Host…" else "Always-On VPN active — locating Host…"
+                    )
+                ) {
+                    setError("Android blocked Always-On foreground VPN start.")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                startAlwaysOnBootstrap(alwaysOn, lockdown)
+                return START_STICKY
             }
         }
+    }
+
+    private fun startAlwaysOnBootstrap(alwaysOn: Boolean, lockdown: Boolean) {
+        if (alwaysOnAcquireJob?.isActive == true) return
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        alwaysOnAcquireJob = serviceScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+            registerWifiWakeupCallback()
+            val repo = GatewayPreferencesRepository.getInstance(applicationContext)
+
+            // If user hasn't consented VPN permission yet, report and exit cleanly
+            if (runCatching { prepare(applicationContext) != null }.getOrDefault(false)) {
+                tearDownTunnel(preserveSelectedHost = true, keepForeground = false)
+                setError("VPN permission is required before Always-On VPN can start. Open RelayGate and tap Connect once.")
+                stopSelf()
+                return@launch
+            }
+
+            var attempt = 0
+            while (isActive) {
+                attempt++
+                val cfg = repo.configFlow.first()
+                val ports = cfg.clientPortSelection
+                val rawSettings = cfg.clientDataSettings
+                val (liveAlwaysOn, liveLockdown) = readSystemAlwaysOnFlags(systemServiceIntent = alwaysOn)
+                val hasLan = hasLocalLanOrWifiNetwork()
+
+                // Skip UDP/TCP Host discovery when no Wi-Fi/LAN interface is attached;
+                // ConnectivityManager.NetworkCallback wakes this loop immediately on association.
+                val candidateHost = if (hasLan) findReachableHostForAlwaysOn(cfg, ports) else null
+                if (candidateHost != null && !candidateHost.hasBlockingIssueFor(ports)) {
+                    establishTunnel(candidateHost, ports, rawSettings, isReconnect = attempt > 1)
+                    return@launch
+                }
+
+                // Immediately hold a Standby Lockdown-safe TUN on attempt 1 so Android's Always-On
+                // manager registers an active interface without error notifications or traffic leaks.
+                if (tunInterface == null) {
+                    val standbyOk = establishStandbyAlwaysOnTunnel(
+                        ports = ports,
+                        rawSettings = rawSettings,
+                        alwaysOn = liveAlwaysOn,
+                        lockdown = liveLockdown
+                    )
+                    if (!standbyOk) {
+                        tearDownTunnel(preserveSelectedHost = true, keepForeground = false)
+                        setError("Unable to establish Always-On VPN interface. Grant VPN permission in RelayGate.")
+                        stopSelf()
+                        return@launch
+                    }
+                } else {
+                    val nextDetail = when {
+                        !hasLan && liveLockdown -> "Lockdown active — waiting for Wi-Fi connection…"
+                        !hasLan -> "Always-On standby — waiting for Wi-Fi connection…"
+                        liveLockdown -> "Always-On Lockdown active — waiting for RelayGate Host on Wi-Fi (attempt $attempt)…"
+                        else -> "Always-On VPN standby — searching for RelayGate Host on Wi-Fi (attempt $attempt)…"
+                    }
+                    val prev = _state.value
+                    if (prev.status != ClientTunnelStatus.RECONNECTING ||
+                        prev.isAlwaysOn != liveAlwaysOn ||
+                        prev.isLockdownEnabled != liveLockdown ||
+                        !prev.isWaitingForHost ||
+                        prev.reconnectAttempts != attempt ||
+                        prev.statusDetail != nextDetail
+                    ) {
+                        _state.value = prev.copy(
+                            status = ClientTunnelStatus.RECONNECTING,
+                            isAlwaysOn = liveAlwaysOn,
+                            isLockdownEnabled = liveLockdown,
+                            lockdownRulesEnforced = liveLockdown,
+                            isWaitingForHost = true,
+                            reconnectAttempts = attempt,
+                            statusDetail = nextDetail
+                        )
+                    }
+                }
+
+                val waitMs = computeAlwaysOnBackoffMs(attempt, hasLan)
+                withTimeoutOrNull(waitMs) { alwaysOnWakeChannel.receive() }
+            }
+        }
+    }
+
+    private suspend fun findReachableHostForAlwaysOn(
+        cfg: com.example.model.GatewayConfig,
+        ports: ClientPortSelection
+    ): DiscoveredRelayHost? {
+        val savedIp = cfg.lastClientHostIp.trim()
+        if (ProxySecurityGuard.isPrivateLanIpv4(savedIp)) {
+            val direct = RelayHostDiscovery.verifyHostStatus(
+                hostIp = savedIp,
+                httpPort = cfg.lastClientHttpPort,
+                fallbackSocksPort = cfg.lastClientSocksPort,
+                fallbackDnsPort = cfg.lastClientDnsPort,
+                source = HostDiscoverySource.MANUAL,
+                allowLoopback = false,
+                connectTimeoutMs = 450,
+                soTimeoutMs = 650,
+                protectSocket = { protect(it) }
+            )
+            if (direct != null && !direct.hasBlockingIssueFor(ports)) {
+                updateDiscoveredHosts(listOf(direct), isScanning = false)
+                return direct
+            }
+        }
+
+        val discovered = RelayHostDiscovery.discoverHosts(
+            context = applicationContext,
+            lastSavedHostIp = savedIp,
+            defaultHttpPort = cfg.lastClientHttpPort,
+            defaultSocksPort = cfg.lastClientSocksPort,
+            defaultDnsPort = cfg.lastClientDnsPort,
+            protectSocket = { protect(it) },
+            protectDatagram = { protect(it) }
+        )
+        if (discovered.isNotEmpty()) {
+            updateDiscoveredHosts(discovered, isScanning = false)
+        }
+        return discovered.firstOrNull { !it.hasBlockingIssueFor(ports) } ?: discovered.firstOrNull()
+    }
+
+    private fun establishStandbyAlwaysOnTunnel(
+        ports: ClientPortSelection,
+        rawSettings: ClientVpnDataSettings,
+        alwaysOn: Boolean,
+        lockdown: Boolean
+    ): Boolean = synchronized(tunnelLock) {
+        tunnelGeneration.incrementAndGet()
+        tearDownTunnelLocked(
+            preserveSelectedHost = true,
+            keepForeground = true,
+            updateStateToDisconnected = false
+        )
+
+        val effectiveSettings = rawSettings.resolveEffectiveForSystem(alwaysOn, lockdown)
+        val safeMtu = effectiveSettings.normalizedMtu
+        val tunFd = runCatching {
+            val builder = Builder()
+                .setSession(if (lockdown) "RelayGate Lockdown Standby" else "RelayGate Always-On Standby")
+                .setMtu(safeMtu)
+                .addAddress(TUN_CLIENT_IP, 32)
+                .addDnsServer(TUN_VIRTUAL_DNS_IP)
+                .addRoute(TUN_VIRTUAL_DNS_IP, 32)
+
+            val routes = if (lockdown || !effectiveSettings.bypassLan) {
+                TunPacketRelay.buildIpv4RoutesExcludingIp("127.0.0.1")
+            } else {
+                TunPacketRelay.buildPublicIpv4RoutesExcludingPrivateLan()
+            }
+            for ((prefix, mask) in routes) {
+                builder.addRoute(prefix, mask)
+            }
+
+            if (lockdown || effectiveSettings.blockIpv6Leaks) {
+                runCatching {
+                    builder.addAddress(TUN_CLIENT_IPV6, 128)
+                    builder.addRoute("::", 0)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(effectiveSettings.meteredDataSaver)
+            }
+            runCatching { builder.addDisallowedApplication(packageName) }
+            builder.establish()
+        }.getOrNull() ?: return@synchronized false
+
+        tunInterface = tunFd
+        standbyDrainJob = serviceScope.launch(ProxyConcurrencyPools.acceptorDispatcher) {
+            val drainBuf = ByteArray(maxOf(safeMtu, 4096))
+            runCatching {
+                FileInputStream(tunFd.fileDescriptor).use { input ->
+                    while (isActive) {
+                        val read = input.read(drainBuf)
+                        if (read <= 0) break
+                    }
+                }
+            }
+        }
+
+        val detail = if (lockdown) {
+            "Always-On Lockdown active — waiting for RelayGate Host on Wi-Fi…"
+        } else {
+            "Always-On VPN standby — searching for RelayGate Host on Wi-Fi…"
+        }
+        _state.value = _state.value.copy(
+            status = ClientTunnelStatus.RECONNECTING,
+            activeHost = null,
+            activePorts = ports,
+            activeMtu = safeMtu,
+            isAlwaysOn = alwaysOn,
+            isLockdownEnabled = lockdown,
+            lockdownRulesEnforced = lockdown,
+            isWaitingForHost = true,
+            bypassLanActive = effectiveSettings.bypassLan,
+            ipv6ProtectionActive = lockdown || effectiveSettings.blockIpv6Leaks,
+            appliedSplitTunnelMode = effectiveSettings.effectiveSplitTunnelMode(packageName),
+            appliedSplitTunnelCount = 0,
+            currentUpBps = 0L,
+            currentDownBps = 0L,
+            activeTcpSessions = 0,
+            errorMessage = null,
+            statusDetail = detail
+        )
+        updateNotification(
+            if (lockdown) "Lockdown Standby • Waiting for Host" else "Always-On Standby • Waiting for Host"
+        )
+        requestTileRefresh()
+        true
+    }
+
+    private fun registerWifiWakeupCallback() {
+        if (wifiNetworkCallback != null) return
+        val cm = connectivityManager ?: return
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                alwaysOnWakeChannel.trySend(Unit)
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
+                alwaysOnWakeChannel.trySend(Unit)
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            wifiNetworkCallback = cb
+        }
+    }
+
+    private fun unregisterWifiWakeupCallback() {
+        val cb = wifiNetworkCallback ?: return
+        wifiNetworkCallback = null
+        val cm = connectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
     }
 
     private fun establishTunnel(
         host: DiscoveredRelayHost,
         ports: ClientPortSelection,
-        settings: ClientVpnDataSettings,
+        rawSettings: ClientVpnDataSettings,
         isReconnect: Boolean
     ): Unit = synchronized(tunnelLock) {
+        val (alwaysOn, lockdown) = readSystemAlwaysOnFlags()
+        val settings = rawSettings.resolveEffectiveForSystem(alwaysOn, lockdown)
         val currentGen = tunnelGeneration.incrementAndGet()
         tearDownTunnelLocked(
             preserveSelectedHost = true,
@@ -526,6 +918,10 @@ class ClientProxyVpnService : VpnService() {
             selectedHost = host,
             activePorts = ports,
             activeMtu = safeMtu,
+            isAlwaysOn = alwaysOn,
+            isLockdownEnabled = lockdown,
+            lockdownRulesEnforced = lockdown,
+            isWaitingForHost = false,
             dataLimitReached = false,
             errorMessage = null,
             statusDetail = if (isReconnect) {
@@ -549,7 +945,7 @@ class ClientProxyVpnService : VpnService() {
                 ServerSocket().apply {
                     reuseAddress = false
                     receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
-                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 128)
+                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 256)
                 }
             }.getOrNull()
         } else {
@@ -560,7 +956,7 @@ class ClientProxyVpnService : VpnService() {
 
         var appliedSplitMode = ClientSplitTunnelMode.OFF
         var appliedSplitCount = 0
-        val ipv6LeakGuardActive = settings.blockIpv6Leaks && (ports.useSocks || ports.useDns)
+        val ipv6LeakGuardActive = lockdown || (settings.blockIpv6Leaks && (ports.useSocks || ports.useDns))
 
         val tunFd = runCatching {
             val builder = Builder()
@@ -573,8 +969,8 @@ class ClientProxyVpnService : VpnService() {
                 builder.addRoute(TUN_VIRTUAL_DNS_IP, 32)
             }
 
-            if (ports.useSocks) {
-                val routes = if (settings.bypassLan) {
+            if (ports.useSocks || lockdown) {
+                val routes = if (settings.bypassLan && !lockdown) {
                     TunPacketRelay.buildPublicIpv4RoutesExcludingPrivateLan()
                 } else {
                     TunPacketRelay.buildIpv4RoutesExcludingIp(host.hostIp)
@@ -609,10 +1005,10 @@ class ClientProxyVpnService : VpnService() {
                 }
             }
 
-            // Per-App Split Tunneling (never mixes addAllowedApplication and addDisallowedApplication)
+            // Per-App Split Tunneling (under Lockdown, All Apps are routed so Android doesn't block excluded apps)
             val sanitizedApps = settings.sanitizedPackages(packageName)
             val requestedMode = settings.effectiveSplitTunnelMode(packageName)
-            if (requestedMode == ClientSplitTunnelMode.INCLUDE_ONLY && sanitizedApps.isNotEmpty()) {
+            if (!lockdown && requestedMode == ClientSplitTunnelMode.INCLUDE_ONLY && sanitizedApps.isNotEmpty()) {
                 var addedCount = 0
                 for (pkg in sanitizedApps) {
                     if (runCatching { builder.addAllowedApplication(pkg); true }.getOrDefault(false)) {
@@ -629,7 +1025,7 @@ class ClientProxyVpnService : VpnService() {
             } else {
                 // Always exclude RelayGate itself so our protected & discovery sockets stay outside TUN
                 runCatching { builder.addDisallowedApplication(packageName) }
-                if (requestedMode == ClientSplitTunnelMode.EXCLUDE && sanitizedApps.isNotEmpty()) {
+                if (!lockdown && requestedMode == ClientSplitTunnelMode.EXCLUDE && sanitizedApps.isNotEmpty()) {
                     var excludedCount = 0
                     for (pkg in sanitizedApps) {
                         if (runCatching { builder.addDisallowedApplication(pkg); true }.getOrDefault(false)) {
@@ -706,6 +1102,7 @@ class ClientProxyVpnService : VpnService() {
             append("${ports.countBadge} • $activeChannelsDetail -> ${host.hostIp}")
             append(" • MTU $safeMtu")
             if (ipv6LeakGuardActive) append(" • IPv6 Guard")
+            if (lockdown) append(" • Lockdown")
         }
 
         appliedHost = host
@@ -737,6 +1134,10 @@ class ClientProxyVpnService : VpnService() {
             dataLimitReached = false,
             appliedSplitTunnelMode = appliedSplitMode,
             appliedSplitTunnelCount = appliedSplitCount,
+            isAlwaysOn = alwaysOn,
+            isLockdownEnabled = lockdown,
+            lockdownRulesEnforced = lockdown,
+            isWaitingForHost = false,
             uptimeSeconds = ((System.currentTimeMillis() - connectedAtMillis) / 1000L).coerceAtLeast(0L),
             statusDetail = modeLabel,
             errorMessage = null
@@ -761,6 +1162,8 @@ class ClientProxyVpnService : VpnService() {
             var lastProbeTick = 0
             var cachedHistorySnapshot = emptyList<ThroughputSample>()
             var lastIdleEmitted = false
+            var lastNotifiedZeroSpeed = false
+            var lastNotifiedTotalBytes = -1L
             while (isActive && tunnelGeneration.get() == expectedGeneration && tunInterface != null) {
                 val activeSettings = liveSettings
                 val nowMs = System.currentTimeMillis()
@@ -842,7 +1245,7 @@ class ClientProxyVpnService : VpnService() {
                         throughputHistory = historyToEmit,
                         dnsQueriesForwarded = dnsForwarded.get(),
                         dnsCacheHits = dnsCacheHits.get(),
-                        dnsCacheEntries = packetRelay?.dnsCacheSize() ?: 0,
+                        dnsCacheEntries = if (ports.useDns) (packetRelay?.dnsCacheSize() ?: 0) else 0,
                         tcpStreamsForwarded = tcpStreams.get(),
                         activeTcpSessions = activeStreams,
                         ipv6PacketsBlocked = ipv6Blocked.get(),
@@ -857,10 +1260,15 @@ class ClientProxyVpnService : VpnService() {
                     refreshWakeLock()
                 }
 
-                // 3. Live notification speed readout every 3 seconds (deduplicated to avoid idle Binder IPC)
+                // 3. Live notification speed readout every 3 seconds; skip formatting when idle and unchanged
                 if (tickCount % 3 == 0) {
-                    val speedLine = "↓ ${formatRateCompact(downBps)} • ↑ ${formatRateCompact(upBps)} • ${formatBytesCompact(totalSessionBytes)}"
-                    updateNotification("$speedLine ($endpointSummary)")
+                    val zeroSpeed = upBps == 0L && downBps == 0L
+                    if (!(zeroSpeed && lastNotifiedZeroSpeed && lastNotifiedTotalBytes == totalSessionBytes)) {
+                        lastNotifiedZeroSpeed = zeroSpeed
+                        lastNotifiedTotalBytes = totalSessionBytes
+                        val speedLine = "↓ ${formatRateCompact(downBps)} • ↑ ${formatRateCompact(upBps)} • ${formatBytesCompact(totalSessionBytes)}"
+                        updateNotification("$speedLine ($endpointSummary)")
+                    }
                 }
 
                 // 4. Traffic-aware Host RTT Heartbeat & Auto-Reconnect Watchdog
@@ -900,6 +1308,7 @@ class ClientProxyVpnService : VpnService() {
     ) {
         reconnectJob?.cancel()
         reconnectJob = serviceScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+            val (alwaysOn, lockdown) = readSystemAlwaysOnFlags()
             synchronized(tunnelLock) {
                 if (tunnelGeneration.get() != expectedGeneration) return@launch
                 tunnelGeneration.incrementAndGet()
@@ -909,30 +1318,60 @@ class ClientProxyVpnService : VpnService() {
                     updateStateToDisconnected = false
                 )
             }
+            if (alwaysOn || lockdown) {
+                registerWifiWakeupCallback()
+                establishStandbyAlwaysOnTunnel(
+                    ports = ports,
+                    rawSettings = settings,
+                    alwaysOn = alwaysOn,
+                    lockdown = lockdown
+                )
+            }
             val probePort = ports.primaryPortFor(host)
 
-            for (attempt in 1..MAX_RECONNECT_ATTEMPTS) {
-                if (!isActive) return@launch
+            var attempt = 0
+            while (isActive) {
+                attempt++
+                if (!alwaysOn && attempt > MAX_RECONNECT_ATTEMPTS) {
+                    break
+                }
+                val (curAlwaysOn, curLockdown) = readSystemAlwaysOnFlags()
+                val hasLan = hasLocalLanOrWifiNetwork()
                 _state.value = _state.value.copy(
                     status = ClientTunnelStatus.RECONNECTING,
                     activeHost = null,
+                    isAlwaysOn = curAlwaysOn,
+                    isLockdownEnabled = curLockdown,
+                    lockdownRulesEnforced = curLockdown,
+                    isWaitingForHost = curAlwaysOn || curLockdown,
                     currentUpBps = 0L,
                     currentDownBps = 0L,
                     activeTcpSessions = 0,
                     hostLatencyMs = null,
                     reconnectAttempts = attempt,
-                    statusDetail = "Host ${host.hostIp} unreachable — auto-reconnecting (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)…"
+                    statusDetail = when {
+                        !hasLan && curLockdown -> "Lockdown active — waiting for Wi-Fi connection…"
+                        !hasLan && curAlwaysOn -> "Always-On standby — waiting for Wi-Fi connection…"
+                        curLockdown -> "Host ${host.hostIp} unreachable — Lockdown active, reconnecting (attempt $attempt)…"
+                        curAlwaysOn -> "Host ${host.hostIp} unreachable — Always-On reconnecting (attempt $attempt)…"
+                        else -> "Host ${host.hostIp} unreachable — auto-reconnecting (attempt $attempt/$MAX_RECONNECT_ATTEMPTS)…"
+                    }
                 )
-                updateNotification("Reconnecting to ${host.hostIp} ($attempt/$MAX_RECONNECT_ATTEMPTS)…")
+                updateNotification(
+                    when {
+                        !hasLan && curAlwaysOn -> "Standby • Waiting for Wi-Fi"
+                        curAlwaysOn -> "Reconnecting to ${host.hostIp} ($attempt)…"
+                        else -> "Reconnecting to ${host.hostIp} ($attempt/$MAX_RECONNECT_ATTEMPTS)…"
+                    }
+                )
 
-                val backoffMs = when {
-                    attempt <= 2 -> 2_000L
-                    attempt <= 5 -> 3_500L
-                    attempt <= 10 -> 6_000L
-                    else -> 10_000L
-                }
-                delay(backoffMs)
+                val backoffMs = computeAlwaysOnBackoffMs(attempt, hasLan)
+                withTimeoutOrNull(backoffMs) { alwaysOnWakeChannel.receive() }
                 if (!isActive) return@launch
+
+                if (!hasLan && !hasLocalLanOrWifiNetwork()) {
+                    continue
+                }
 
                 val rtt = probeHostReachabilityMs(host.hostIp, probePort)
                 if (rtt != null) {
@@ -940,6 +1379,26 @@ class ClientProxyVpnService : VpnService() {
                     latestHostRttMs = rtt
                     establishTunnel(host, ports, settings, isReconnect = true)
                     return@launch
+                }
+
+                // Periodically scan Wi-Fi in case the Host phone's LAN IP changed while Always-On is waiting
+                if (curAlwaysOn && attempt % 3 == 0) {
+                    val discovered = RelayHostDiscovery.discoverHosts(
+                        context = applicationContext,
+                        lastSavedHostIp = host.hostIp,
+                        defaultHttpPort = host.httpPort,
+                        defaultSocksPort = host.socksPort,
+                        defaultDnsPort = host.dnsPort,
+                        protectSocket = { protect(it) },
+                        protectDatagram = { protect(it) }
+                    )
+                    val fallbackHost = discovered.firstOrNull { !it.hasBlockingIssueFor(ports) }
+                    if (fallbackHost != null) {
+                        if (!isActive) return@launch
+                        updateDiscoveredHosts(discovered, isScanning = false)
+                        establishTunnel(fallbackHost, ports, settings, isReconnect = true)
+                        return@launch
+                    }
                 }
             }
 
@@ -964,12 +1423,8 @@ class ClientProxyVpnService : VpnService() {
         }.getOrNull()
     }
 
-    private fun currentActiveStreamCount(): Int {
-        val tunCount = packetRelay?.activeSessionCount() ?: 0
-        // Loopback forwarder holds 2 sockets per client (localClient + upstream)
-        val loopbackStreams = activeForwardSockets.size / 2
-        return tunCount + loopbackStreams
-    }
+    private fun currentActiveStreamCount(): Int =
+        (packetRelay?.activeSessionCount() ?: 0) + activeLoopbackStreams.get().coerceAtLeast(0)
 
     private fun resetCountersLocked() {
         bytesUp.set(0L)
@@ -1063,6 +1518,7 @@ class ClientProxyVpnService : VpnService() {
     private suspend fun forwardLoopbackProxyClient(localClient: Socket, hostEndpoint: InetSocketAddress) {
         val upstream = Socket()
         activeForwardSockets.add(upstream)
+        activeLoopbackStreams.incrementAndGet()
         try {
             protect(upstream)
             SocketRelayEngine.tuneSocket(localClient, idleTimeoutMs = 120_000)
@@ -1072,25 +1528,41 @@ class ClientProxyVpnService : VpnService() {
 
             coroutineScope {
                 val down = launch(ProxyConcurrencyPools.relayDataDispatcher) {
-                    pipeBytesAdaptive(upstream.getInputStream(), localClient.getOutputStream(), isUpload = false)
-                    runCatching { localClient.shutdownOutput() }
+                    val cleanEof = pipeBytesAdaptive(upstream.getInputStream(), localClient.getOutputStream(), isUpload = false)
+                    if (cleanEof) {
+                        runCatching { localClient.shutdownOutput() }
+                    } else {
+                        // Fail-fast close unblocks the uplink coroutine if upstream reset/timed out
+                        runCatching { localClient.close() }
+                        runCatching { upstream.close() }
+                    }
                 }
-                pipeBytesAdaptive(localClient.getInputStream(), upstream.getOutputStream(), isUpload = true)
-                runCatching { upstream.shutdownOutput() }
+                val cleanUpEof = pipeBytesAdaptive(localClient.getInputStream(), upstream.getOutputStream(), isUpload = true)
+                if (cleanUpEof) {
+                    runCatching { upstream.shutdownOutput() }
+                } else {
+                    runCatching { upstream.close() }
+                    runCatching { localClient.close() }
+                }
                 down.join()
             }
         } catch (_: Exception) {
             // Client closed or Host unreachable
         } finally {
+            activeLoopbackStreams.decrementAndGet()
             activeForwardSockets.remove(upstream)
             runCatching { upstream.close() }
         }
     }
 
-    private fun pipeBytesAdaptive(input: InputStream, output: OutputStream, isUpload: Boolean) {
+    /**
+     * Streams bytes using adaptive pooled buffers (16 KB -> 64 KB bulk promotion after 64 KB).
+     * Returns `true` on clean EOF or `false` on I/O error/timeout so peers can tear down immediately.
+     */
+    private fun pipeBytesAdaptive(input: InputStream, output: OutputStream, isUpload: Boolean): Boolean {
         var lease = RelayBufferPool.borrowRelayBuffer()
         var totalTransferred = 0L
-        try {
+        return try {
             while (true) {
                 if (totalTransferred >= 64 * 1024L && lease.sizeClass == BufferSizeClass.RELAY_16KB) {
                     lease.close()
@@ -1100,16 +1572,13 @@ class ClientProxyVpnService : VpnService() {
                 val n = input.read(buf)
                 if (n <= 0) break
                 output.write(buf, 0, n)
-                // Flush immediately for interactive frames; bulk reads stream straight to socket
-                if (n < 8 * 1024) {
-                    output.flush()
-                }
                 totalTransferred += n.toLong()
                 if (isUpload) bytesUp.addAndGet(n.toLong()) else bytesDown.addAndGet(n.toLong())
             }
             runCatching { output.flush() }
+            true
         } catch (_: Exception) {
-            // Normal half-close or socket teardown
+            false
         } finally {
             lease.close()
         }
@@ -1145,8 +1614,11 @@ class ClientProxyVpnService : VpnService() {
         localLoopbackProxyServer = null
         activeForwardSockets.forEach { sock -> runCatching { sock.close() } }
         activeForwardSockets.clear()
+        activeLoopbackStreams.set(0)
         relayJob?.cancel()
         relayJob = null
+        standbyDrainJob?.cancel()
+        standbyDrainJob = null
         packetRelay?.stopAllSessions()
         packetRelay = null
         runCatching { tunInterface?.close() }
@@ -1157,6 +1629,7 @@ class ClientProxyVpnService : VpnService() {
         releaseRadioLocks()
 
         if (updateStateToDisconnected) {
+            unregisterWifiWakeupCallback()
             val prev = _state.value
             _state.value = prev.copy(
                 status = ClientTunnelStatus.DISCONNECTED,
@@ -1167,6 +1640,7 @@ class ClientProxyVpnService : VpnService() {
                 activeTcpSessions = 0,
                 hostLatencyMs = null,
                 reconnectAttempts = 0,
+                isWaitingForHost = false,
                 uptimeSeconds = 0L,
                 statusDetail = "Disconnected. Tap Connect whenever connected to the Host's Wi-Fi."
             )
@@ -1190,16 +1664,24 @@ class ClientProxyVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        systemAlwaysOnSticky = false
+        alwaysOnAcquireJob?.cancel()
+        alwaysOnAcquireJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        unregisterWifiWakeupCallback()
         tearDownTunnel()
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        activeServiceInstance = null
+        alwaysOnAcquireJob?.cancel()
+        alwaysOnAcquireJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        unregisterWifiWakeupCallback()
         tearDownTunnel()
         serviceScope.cancel()
         super.onDestroy()
@@ -1223,6 +1705,7 @@ class ClientProxyVpnService : VpnService() {
     private val cachedStopPendingIntent: PendingIntent by lazy {
         val stopIntent = Intent(this, ClientProxyVpnService::class.java).apply {
             action = ACTION_DISCONNECT
+            putExtra(EXTRA_APP_INITIATED, true)
         }
         PendingIntent.getService(
             this,
@@ -1242,7 +1725,7 @@ class ClientProxyVpnService : VpnService() {
                 description = getString(R.string.notif_client_channel_desc)
                 setShowBadge(false)
             }
-            val nm = getSystemService(NotificationManager::class.java)
+            val nm = notificationManager ?: return
             nm.createNotificationChannel(channel)
         }
     }
@@ -1266,8 +1749,7 @@ class ClientProxyVpnService : VpnService() {
         if (contentText == lastNotifiedText) return
         lastNotifiedText = contentText
         runCatching {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.notify(CLIENT_NOTIFICATION_ID, buildNotification(contentText))
+            notificationManager?.notify(CLIENT_NOTIFICATION_ID, buildNotification(contentText))
         }
     }
 
