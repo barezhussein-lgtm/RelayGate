@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -45,9 +44,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,9 +73,14 @@ import com.example.ui.DnsStatsSummary
 import com.example.ui.DohDiagnosticState
 import com.example.ui.components.AddCustomDohProviderDialog
 import com.example.ui.components.CompactChoiceChip
+import com.example.ui.components.EmptyStatePanel
+import com.example.ui.components.MetricTile
 import com.example.ui.components.ProtocolPill
+import com.example.ui.components.RelayCardSurface
 import com.example.ui.components.SectionHeader
-import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.components.TonalIconBadge
+import com.example.ui.theme.tabularMono
+import com.example.ui.theme.tabularNumbers
 
 enum class DohProviderFilter(val id: String, val label: String) {
     ALL("all", "All"),
@@ -135,6 +139,12 @@ fun DohProvidersScreen(
             DohProviderFilter.CUSTOM -> emptyList()
         }
     }
+    val builtInPairs = remember(filteredBuiltIn, adaptiveSpec.cardColumns) {
+        if (adaptiveSpec.cardColumns >= 2) filteredBuiltIn.chunked(2) else emptyList()
+    }
+    val customPairs = remember(cfg.customDohProviders, adaptiveSpec.cardColumns) {
+        if (adaptiveSpec.cardColumns >= 2) cfg.customDohProviders.chunked(2) else emptyList()
+    }
 
     val showCustomSection = selectedFilter == DohProviderFilter.ALL || selectedFilter == DohProviderFilter.CUSTOM
 
@@ -142,9 +152,9 @@ fun DohProvidersScreen(
     val heroGradient = remember(colorScheme) {
         Brush.linearGradient(
             colors = listOf(
-                colorScheme.primaryContainer.copy(alpha = 0.55f),
+                colorScheme.primaryContainer.copy(alpha = 0.45f),
                 colorScheme.surfaceContainer,
-                colorScheme.secondaryContainer.copy(alpha = 0.35f)
+                colorScheme.secondaryContainer.copy(alpha = 0.28f)
             )
         )
     }
@@ -170,7 +180,9 @@ fun DohProvidersScreen(
                 ) {
                     IconButton(
                         onClick = onNavigateBack,
-                        modifier = Modifier.testTag("doh_manager_back_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("doh_manager_back_button")
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -198,20 +210,17 @@ fun DohProvidersScreen(
 
             // Active Encrypted Resolver Hero Card
             item(key = "doh_hero_card", contentType = "hero") {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("doh_active_hero_card"),
+                RelayCardSurface(
+                    modifier = Modifier.testTag("doh_active_hero_card"),
                     shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.25.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                    accentBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(heroGradient)
                             .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -220,13 +229,13 @@ fun DohProvidersScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.EnhancedEncryption,
+                                TonalIconBadge(
+                                    icon = Icons.Rounded.EnhancedEncryption,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(22.dp)
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    iconTint = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
                                     text = "ACTIVE ENCRYPTED RESOLVER",
@@ -261,10 +270,28 @@ fun DohProvidersScreen(
                             )
                             Text(
                                 text = activeProviderUrl,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                style = MaterialTheme.typography.bodySmall.tabularMono(),
                                 color = MaterialTheme.colorScheme.secondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MetricTile(
+                                label = "DNS CACHE",
+                                value = "${dnsStats.dnsCacheEntries}",
+                                accentColor = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricTile(
+                                label = "AVG LATENCY",
+                                value = if (dnsStats.avgDnsLatencyMs > 0L) "${dnsStats.avgDnsLatencyMs} ms" else "—",
+                                accentColor = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.weight(1f)
                             )
                         }
 
@@ -285,18 +312,6 @@ fun DohProvidersScreen(
                                 onClick = { onToggleAdShield(!cfg.adTrackerShieldEnabled) },
                                 modifier = Modifier.testTag("doh_hero_ad_shield_toggle")
                             )
-                            ProtocolPill(
-                                label = "CACHE ${dnsStats.dnsCacheEntries}",
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (dnsStats.avgDnsLatencyMs > 0L) {
-                                ProtocolPill(
-                                    label = "AVG ${dnsStats.avgDnsLatencyMs}ms",
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            }
                         }
                     }
                 }
@@ -384,24 +399,18 @@ fun DohProvidersScreen(
             item(key = "doh_probe_banner", contentType = "banner") {
                 AnimatedVisibility(visible = !showAddDialog && (diagnostics.endpointTesting || diagnostics.endpointTestResult != null)) {
                     val res = diagnostics.endpointTestResult
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("doh_live_probe_banner"),
-                        shape = MaterialTheme.shapes.medium,
-                        color = when {
+                    RelayCardSurface(
+                        modifier = Modifier.testTag("doh_live_probe_banner"),
+                        containerColor = when {
                             diagnostics.endpointTesting -> MaterialTheme.colorScheme.surfaceContainerHigh
-                            res?.success == true -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
-                            else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f)
+                            res?.success == true -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.58f)
                         },
-                        border = BorderStroke(
-                            1.dp,
-                            when {
-                                diagnostics.endpointTesting -> MaterialTheme.colorScheme.outlineVariant
-                                res?.success == true -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.error
-                            }
-                        )
+                        accentBorderColor = when {
+                            diagnostics.endpointTesting -> null
+                            res?.success == true -> MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                            else -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                        }
                     ) {
                         Row(
                             modifier = Modifier
@@ -435,7 +444,7 @@ fun DohProvidersScreen(
                                         } else {
                                             "${res.providerName} probe failed"
                                         },
-                                        style = MaterialTheme.typography.labelLarge,
+                                        style = MaterialTheme.typography.labelLarge.tabularNumbers(),
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
@@ -445,13 +454,16 @@ fun DohProvidersScreen(
                                         } else {
                                             res.errorMessage ?: "Unable to reach HTTPS endpoint"
                                         },
-                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        style = MaterialTheme.typography.bodySmall.tabularMono(),
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                IconButton(onClick = onClearEndpointTest) {
+                                IconButton(
+                                    onClick = onClearEndpointTest,
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Close,
                                         contentDescription = "Dismiss probe result",
@@ -491,6 +503,7 @@ fun DohProvidersScreen(
                 item(key = "doh_builtin_header", contentType = "section_header") {
                     SectionHeader(
                         title = "Trusted Public Providers (${filteredBuiltIn.size})",
+                        accentColor = MaterialTheme.colorScheme.primary,
                         trailing = {
                             Text(
                                 text = "Tap or switch to activate",
@@ -501,18 +514,50 @@ fun DohProvidersScreen(
                     )
                 }
 
-                items(filteredBuiltIn, key = { it.id }, contentType = { "builtin_provider" }) { provider ->
-                    val isSelected = cfg.dohProvider == provider
-                    val benchmark = diagnostics.benchmarkResults[provider]
-                    val isFastest = diagnostics.fastestProvider == provider && benchmark?.success == true
-                    BuiltInDohProviderCard(
-                        provider = provider,
-                        isSelected = isSelected,
-                        benchmark = benchmark,
-                        isFastest = isFastest,
-                        onSelect = { onSelectBuiltInProvider(provider) },
-                        onTest = { onTestEndpoint(provider.url, provider.displayName, "") }
-                    )
+                if (adaptiveSpec.cardColumns >= 2) {
+                    items(
+                        items = builtInPairs,
+                        key = { pair -> pair.joinToString("|") { it.id } },
+                        contentType = { "builtin_provider_pair" }
+                    ) { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            pair.forEach { provider ->
+                                val isSelected = cfg.dohProvider == provider
+                                val benchmark = diagnostics.benchmarkResults[provider]
+                                val isFastest = diagnostics.fastestProvider == provider && benchmark?.success == true
+                                Box(modifier = Modifier.weight(1f)) {
+                                    BuiltInDohProviderCard(
+                                        provider = provider,
+                                        isSelected = isSelected,
+                                        benchmark = benchmark,
+                                        isFastest = isFastest,
+                                        onSelect = { onSelectBuiltInProvider(provider) },
+                                        onTest = { onTestEndpoint(provider.url, provider.displayName, "") }
+                                    )
+                                }
+                            }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                } else {
+                    items(filteredBuiltIn, key = { it.id }, contentType = { "builtin_provider" }) { provider ->
+                        val isSelected = cfg.dohProvider == provider
+                        val benchmark = diagnostics.benchmarkResults[provider]
+                        val isFastest = diagnostics.fastestProvider == provider && benchmark?.success == true
+                        BuiltInDohProviderCard(
+                            provider = provider,
+                            isSelected = isSelected,
+                            benchmark = benchmark,
+                            isFastest = isFastest,
+                            onSelect = { onSelectBuiltInProvider(provider) },
+                            onTest = { onTestEndpoint(provider.url, provider.displayName, "") }
+                        )
+                    }
                 }
             }
 
@@ -521,6 +566,7 @@ fun DohProvidersScreen(
                 item(key = "doh_custom_header", contentType = "section_header") {
                     SectionHeader(
                         title = "Custom DoH Endpoints (${cfg.customDohProviders.size})",
+                        accentColor = MaterialTheme.colorScheme.secondary,
                         trailing = {
                             Text(
                                 text = "RFC 8484 HTTPS",
@@ -533,55 +579,49 @@ fun DohProvidersScreen(
 
                 if (cfg.customDohProviders.isEmpty()) {
                     item(key = "doh_custom_empty", contentType = "empty_state") {
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("doh_custom_empty_card"),
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        EmptyStatePanel(
+                            icon = Icons.Rounded.Public,
+                            title = "No Custom DoH Providers Added Yet",
+                            subtitle = "Add your personal NextDNS, Control D, Cisco OpenDNS, or self-hosted HTTPS DNS endpoint with optional bootstrap IP pinning.",
+                            iconTint = MaterialTheme.colorScheme.secondary,
+                            iconContainerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                            actionLabel = "Add Custom Provider",
+                            actionTestTag = "doh_empty_add_button",
+                            onAction = {
+                                onClearEndpointTest()
+                                showAddDialog = true
+                            },
+                            modifier = Modifier.testTag("doh_custom_empty_card")
+                        )
+                    }
+                } else if (adaptiveSpec.cardColumns >= 2) {
+                    items(
+                        items = customPairs,
+                        key = { pair -> pair.joinToString("|") { it.id } },
+                        contentType = { "custom_provider_pair" }
+                    ) { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(18.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Public,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(28.dp)
-                                )
-                                Text(
-                                    text = "No Custom DoH Providers Added Yet",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Add your personal NextDNS, Control D, Cisco OpenDNS, or self-hosted HTTPS DNS endpoint with optional bootstrap IP pinning.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                FilledTonalButton(
-                                    onClick = {
-                                        onClearEndpointTest()
-                                        showAddDialog = true
-                                    },
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("doh_empty_add_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Add,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
+                            pair.forEach { entry ->
+                                val isSelected = cfg.dohProvider == DohProvider.CUSTOM &&
+                                    (activeCustomId == entry.id || cfg.customDohUrl.equals(entry.url, ignoreCase = true))
+                                Box(modifier = Modifier.weight(1f)) {
+                                    CustomDohProviderCard(
+                                        entry = entry,
+                                        isSelected = isSelected,
+                                        benchmark = diagnostics.customBenchmarkResults[entry.id],
+                                        onSelect = { onSelectCustomProvider(entry.id) },
+                                        onTest = {
+                                            onTestEndpoint(entry.url, entry.name, entry.bootstrapIps.joinToString(", "))
+                                        },
+                                        onDelete = { onRemoveCustomProvider(entry.id) }
                                     )
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Add Custom Provider")
                                 }
+                            }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -631,26 +671,21 @@ private fun BuiltInDohProviderCard(
     onSelect: () -> Unit,
     onTest: () -> Unit
 ) {
-    Surface(
+    RelayCardSurface(
         modifier = Modifier
-            .fillMaxWidth()
             .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onSelect)
             .testTag("doh_card_${provider.id}"),
-        shape = MaterialTheme.shapes.medium,
-        color = if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        containerColor = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
         } else {
             MaterialTheme.colorScheme.surfaceContainer
         },
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+        accentBorderColor = if (isSelected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+        } else {
+            null
+        }
     ) {
         Column(
             modifier = Modifier
@@ -663,24 +698,20 @@ private fun BuiltInDohProviderCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isSelected) {
+                TonalIconBadge(
+                    icon = Icons.Rounded.Dns,
+                    contentDescription = null,
+                    containerColor = if (isSelected) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHigh
                     },
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.Dns,
-                            contentDescription = null,
-                            tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
+                    iconTint = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     }
-                }
+                )
 
                 Column(
                     modifier = Modifier.weight(1f),
@@ -718,7 +749,9 @@ private fun BuiltInDohProviderCard(
                 Switch(
                     checked = isSelected,
                     onCheckedChange = { checked -> if (checked) onSelect() },
-                    modifier = Modifier.testTag("doh_switch_${provider.id}")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("doh_switch_${provider.id}")
                 )
             }
 
@@ -730,7 +763,7 @@ private fun BuiltInDohProviderCard(
 
             Text(
                 text = provider.url,
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                style = MaterialTheme.typography.labelSmall.tabularMono(),
                 color = MaterialTheme.colorScheme.secondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -797,7 +830,9 @@ private fun BuiltInDohProviderCard(
 
                 IconButton(
                     onClick = onTest,
-                    modifier = Modifier.testTag("doh_test_${provider.id}")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("doh_test_${provider.id}")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.NetworkCheck,
@@ -821,26 +856,21 @@ private fun CustomDohProviderCard(
     onTest: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Surface(
+    RelayCardSurface(
         modifier = Modifier
-            .fillMaxWidth()
             .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onSelect)
             .testTag("doh_custom_card_${entry.id}"),
-        shape = MaterialTheme.shapes.medium,
-        color = if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        containerColor = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
         } else {
             MaterialTheme.colorScheme.surfaceContainer
         },
-        border = BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+        accentBorderColor = if (isSelected) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+        } else {
+            null
+        }
     ) {
         Column(
             modifier = Modifier
@@ -867,7 +897,7 @@ private fun CustomDohProviderCard(
                     )
                     Text(
                         text = entry.url,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        style = MaterialTheme.typography.labelSmall.tabularMono(),
                         color = MaterialTheme.colorScheme.secondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -876,7 +906,9 @@ private fun CustomDohProviderCard(
                 Switch(
                     checked = isSelected,
                     onCheckedChange = { checked -> if (checked) onSelect() },
-                    modifier = Modifier.testTag("doh_custom_switch_${entry.id}")
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("doh_custom_switch_${entry.id}")
                 )
             }
 
@@ -934,7 +966,9 @@ private fun CustomDohProviderCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = onTest,
-                        modifier = Modifier.testTag("doh_custom_test_${entry.id}")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("doh_custom_test_${entry.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.NetworkCheck,
@@ -945,7 +979,9 @@ private fun CustomDohProviderCard(
                     }
                     IconButton(
                         onClick = onDelete,
-                        modifier = Modifier.testTag("doh_custom_delete_${entry.id}")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("doh_custom_delete_${entry.id}")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.DeleteOutline,

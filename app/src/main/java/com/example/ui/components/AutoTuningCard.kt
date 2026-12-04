@@ -257,7 +257,7 @@ fun AutoTuningConfigSection(
                             AutoTunePermissionRow(
                                 icon = Icons.Rounded.Speed,
                                 title = "Host Proxy QoS & Buffers",
-                                subtitle = "Tunes 128/256 KB TCP windows, backpressure pool (2–10 MB), HTTP socket pool (8–40), and Fair QoS.",
+                                subtitle = "Tunes 128/256 KB TCP windows, backpressure pool (2–10 MB), eviction-aware HTTP sockets (8–40), and Fair QoS.",
                                 checked = config.autoTuneProxyQos,
                                 onCheckedChange = { onTogglePermission(it, null, null, null) },
                                 testTag = "autotune_perm_proxy_qos"
@@ -273,7 +273,7 @@ fun AutoTuningConfigSection(
                             AutoTunePermissionRow(
                                 icon = Icons.Rounded.Dns,
                                 title = "DoH Provider & Backup Failover",
-                                subtitle = "Benchmarks encrypted resolvers, switches on ≥15ms lead, and pins the 2nd-fastest DoH as backup.",
+                                subtitle = "Benchmarks encrypted resolvers while active, switches on ≥15ms lead, and pins the 2nd-fastest DoH as backup.",
                                 checked = config.autoTuneDohProvider,
                                 onCheckedChange = { onTogglePermission(null, null, it, null) },
                                 testTag = "autotune_perm_doh"
@@ -281,7 +281,7 @@ fun AutoTuningConfigSection(
                             AutoTunePermissionRow(
                                 icon = Icons.Rounded.Security,
                                 title = "Best-Effort Safety & Health Probe",
-                                subtitle = "Manages VPN socket pinning, fail-open continuity, and idle-aware loopback RTT monitoring.",
+                                subtitle = "Manages VPN socket pinning, fail-open continuity, and role/idle-aware loopback RTT monitoring.",
                                 checked = config.autoTuneSafetyDiscovery,
                                 onCheckedChange = { onTogglePermission(null, null, null, it) },
                                 testTag = "autotune_perm_safety"
@@ -354,8 +354,14 @@ fun AutoTuningConfigSection(
                                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                             contentColor = MaterialTheme.colorScheme.onSurface
                                         )
+                                        val secs = (autoTuningState.recommendedIntervalMs / 1000L).coerceAtLeast(1L)
+                                        val cadenceText = if (secs >= 120L) {
+                                            "Deep idle ${secs}s"
+                                        } else {
+                                            "Event + ${secs}s"
+                                        }
                                         ProtocolPill(
-                                            label = "Loop ${(autoTuningState.recommendedIntervalMs / 1000L)}s",
+                                            label = cadenceText,
                                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                             contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

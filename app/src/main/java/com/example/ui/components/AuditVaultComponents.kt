@@ -1,8 +1,6 @@
 package com.example.ui.components
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -10,7 +8,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,8 +46,9 @@ import com.example.data.audit.AuditIntegrityResult
 import com.example.data.audit.AuditLogRecord
 import com.example.data.audit.AuditVaultSummary
 import com.example.model.TrafficStatus
-import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RelayTheme
+import com.example.ui.theme.tabularMono
+import com.example.ui.theme.tabularNumbers
 
 @Composable
 fun AuditVaultHeaderCard(
@@ -64,22 +62,15 @@ fun AuditVaultHeaderCard(
     onRequestPurge: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("audit_vault_header_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
-                integrityResult != null && !integrityResult.isValid ->
-                    MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
-                integrityResult != null && integrityResult.isValid ->
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                else -> MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+    RelayCardSurface(
+        modifier = modifier.testTag("audit_vault_header_card"),
+        accentBorderColor = when {
+            integrityResult != null && !integrityResult.isValid ->
+                MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+            integrityResult != null && integrityResult.isValid ->
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+            else -> null
+        }
     ) {
         Column(
             modifier = Modifier
@@ -93,28 +84,20 @@ fun AuditVaultHeaderCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (auditLoggingEnabled) {
+                TonalIconBadge(
+                    icon = Icons.Rounded.EnhancedEncryption,
+                    contentDescription = "Encrypted local audit vault",
+                    containerColor = if (auditLoggingEnabled) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHigh
                     },
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.EnhancedEncryption,
-                            contentDescription = "Encrypted local audit vault",
-                            tint = if (auditLoggingEnabled) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(22.dp)
-                        )
+                    iconTint = if (auditLoggingEnabled) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     }
-                }
+                )
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -148,11 +131,7 @@ fun AuditVaultHeaderCard(
             }
 
             // 4-column Audit KPI Summary
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest
-            ) {
+            RelayInsetWell(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -320,10 +299,7 @@ private fun AuditKpiStat(
     ) {
         Text(
             text = value,
-            style = MaterialTheme.typography.titleSmall.copy(
-                fontFamily = JetBrainsMonoFontFamily,
-                fontWeight = FontWeight.Bold
-            ),
+            style = MaterialTheme.typography.titleSmall.tabularMono(FontWeight.Bold),
             color = when {
                 highlight && warning -> RelayTheme.semanticColors.warning
                 highlight -> MaterialTheme.colorScheme.primary
@@ -359,20 +335,14 @@ fun AuditEventRow(
 
     val isError = record.status == TrafficStatus.ERROR || !record.decryptionOk
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("audit_event_row_${record.id}"),
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(
-            width = 1.dp,
-            color = when {
-                isError -> MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                record.category == AuditCategory.BLOCKED -> RelayTheme.semanticColors.warning.copy(alpha = 0.45f)
-                else -> MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+    RelayCardSurface(
+        modifier = modifier.testTag("audit_event_row_${record.id}"),
+        shape = RoundedCornerShape(14.dp),
+        accentBorderColor = when {
+            isError -> MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+            record.category == AuditCategory.BLOCKED -> RelayTheme.semanticColors.warning.copy(alpha = 0.45f)
+            else -> null
+        }
     ) {
         Column(
             modifier = Modifier
@@ -399,7 +369,7 @@ fun AuditEventRow(
                 }
                 ProtocolPill(
                     label = "#${record.entryHashShort}",
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
@@ -407,7 +377,7 @@ fun AuditEventRow(
                         append(formatTimestamp(record.timestampMillis))
                         record.latencyMs?.let { append(" • ${it}ms") }
                     },
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.align(Alignment.CenterVertically)
                 )
@@ -415,10 +385,7 @@ fun AuditEventRow(
 
             Text(
                 text = record.target,
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = JetBrainsMonoFontFamily,
-                    fontWeight = FontWeight.SemiBold
-                ),
+                style = MaterialTheme.typography.bodyMedium.tabularMono(FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
@@ -440,7 +407,7 @@ fun AuditEventRow(
                         append(')')
                     }
                 },
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                style = MaterialTheme.typography.bodySmall.tabularMono(),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 4,
                 overflow = TextOverflow.Ellipsis

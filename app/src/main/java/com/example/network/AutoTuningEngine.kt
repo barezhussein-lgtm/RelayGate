@@ -33,6 +33,7 @@ data class AutoTuningInputs(
     val httpPoolActiveCount: Int = 0,
     val httpPoolHitRatePercent: Int = 0,
     val httpPoolEvictions: Long = 0L,
+    val isScreenInteractive: Boolean = true,
     val nowMs: Long = System.currentTimeMillis(),
     val lastMutationMs: Long = 0L,
     val lastDohSwitchMs: Long = 0L,
@@ -66,11 +67,26 @@ object AutoTuningEngine {
     const val FAST_LOOP_INTERVAL_MS = 15_000L
     const val LOOP_INTERVAL_MS = 25_000L
     const val IDLE_LOOP_INTERVAL_MS = 60_000L
+    const val IDLE_SCREEN_OFF_INTERVAL_MS = 120_000L
     const val MIN_MUTATION_COOLDOWN_MS = 20_000L
     const val MIN_DOH_SWITCH_COOLDOWN_MS = 120_000L
     const val MIN_MTU_STEP_UP_COOLDOWN_MS = 45_000L
     const val DOH_ADVANTAGE_THRESHOLD_MS = 15L
     const val DOH_BENCHMARK_INTERVAL_MS = 180_000L
+
+    fun shouldRunDohBenchmark(
+        inputs: AutoTuningInputs,
+        lastDohBenchMs: Long,
+        nowMs: Long = inputs.nowMs
+    ): Boolean {
+        if (!inputs.config.autoTuningEnabled || !inputs.config.autoTuneDohProvider) return false
+        if (inputs.forceImmediate) return true
+        if (!inputs.gatewayRunning && !inputs.clientTunnelConnected) return false
+        if (!inputs.isScreenInteractive && inputs.activeClientCount == 0 && inputs.currentTotalBps == 0L) {
+            return false
+        }
+        return lastDohBenchMs == 0L || (nowMs - lastDohBenchMs) >= DOH_BENCHMARK_INTERVAL_MS
+    }
 
     private val decisionIdGen = AtomicLong(0L)
 
@@ -153,9 +169,17 @@ object AutoTuningEngine {
                 }
             }
 
+            val poolCapacityChurn = inputs.httpPoolEvictions >= 8L ||
+                (inputs.httpPoolActiveCount > 0 &&
+                    inputs.httpPoolActiveCount >= (next.httpUpstreamPoolMaxTotal - 4).coerceAtLeast(12))
+            val lowPoolReuseUnderChurn = inputs.memoryTier == MemoryHealthTier.OPTIMAL &&
+                inputs.httpPoolEvictions >= 10L &&
+                inputs.httpPoolHitRatePercent in 1..20
+
             val highConcurrency = inputs.activeClientCount >= 3 ||
                 inputs.currentTotalBps >= 5_000_000L ||
-                inputs.httpPoolActiveCount >= 20
+                inputs.httpPoolActiveCount >= 20 ||
+                (inputs.memoryTier == MemoryHealthTier.OPTIMAL && poolCapacityChurn)
 
             val targetPoolMaxTotal = when {
                 inputs.memoryTier == MemoryHealthTier.PRESSURE -> 8
@@ -175,6 +199,8 @@ object AutoTuningEngine {
             val targetPoolIdleTtlSec = when {
                 inputs.memoryTier == MemoryHealthTier.PRESSURE -> 10
                 inputs.memoryTier == MemoryHealthTier.MODERATE -> 15
+                lowPoolReuseUnderChurn && cfg.autoTuningGoal == AutoTuningGoal.MAX_SPEED_LATENCY -> 15
+                lowPoolReuseUnderChurn && cfg.autoTuningGoal == AutoTuningGoal.BALANCED -> 12
                 cfg.autoTuningGoal == AutoTuningGoal.MAX_SPEED_LATENCY -> 25
                 cfg.autoTuningGoal == AutoTuningGoal.BALANCED -> 20
                 else -> 15
@@ -206,6 +232,10 @@ object AutoTuningEngine {
                         "JVM heap pressure detected — shed buffers & tightened HTTP socket pool"
                     inputs.consecutiveProxyFailures >= 2 ->
                         "Loopback proxy failures detected — tightened queue ceiling & pool cap"
+                    lowPoolReuseUnderChurn ->
+                        "High socket eviction churn (${inputs.httpPoolHitRatePercent}% reuse) — expanded pool & trimmed stale TTL"
+                    poolCapacityChurn && inputs.memoryTier == MemoryHealthTier.OPTIMAL ->
+                        "Socket pool near capacity (${inputs.httpPoolEvictions} evictions) — expanded upstream Keep-Alive pool"
                     inputs.activeClientCount >= 2 && targetQosEnabled ->
                         "${inputs.activeClientCount} concurrent clients — enabled Fair QoS & scaled socket pool"
                     cfg.autoTuningGoal == AutoTuningGoal.MAX_SPEED_LATENCY ->
@@ -409,6 +439,8 @@ object AutoTuningEngine {
             }
             val targetHealthMonitor = when {
                 inputs.gatewayRunning && next.httpEnabled -> true
+                next.appRole == com.example.model.AppRole.CLIENT && !inputs.gatewayRunning ->
+                    inputs.baseline?.localProxyHealthMonitorEnabled ?: false
                 !inputs.gatewayRunning && !inputs.clientTunnelConnected ->
                     inputs.baseline?.localProxyHealthMonitorEnabled ?: false
                 else -> next.localProxyHealthMonitorEnabled
@@ -480,6 +512,10 @@ object AutoTuningEngine {
             (rtt != null && rtt > 180L)
         return when {
             needsFastReaction -> FAST_LOOP_INTERVAL_MS
+            !inputs.isScreenInteractive && !inputs.gatewayRunning && !inputs.clientTunnelConnected ->
+                IDLE_SCREEN_OFF_INTERVAL_MS
+            !inputs.isScreenInteractive && inputs.activeClientCount == 0 && inputs.currentTotalBps == 0L ->
+                IDLE_SCREEN_OFF_INTERVAL_MS
             inputs.gatewayRunning || inputs.clientTunnelConnected -> LOOP_INTERVAL_MS
             else -> IDLE_LOOP_INTERVAL_MS
         }

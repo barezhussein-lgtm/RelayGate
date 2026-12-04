@@ -4,11 +4,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
+import android.os.PowerManager
 import com.example.data.GatewayPreferencesRepository
 import com.example.model.GatewayStatus
 import com.example.network.GatewayTelemetryStore
 import com.example.network.LocalNetworkScanner
 import com.example.network.NetworkMonitor
+import com.example.network.PowerModeCoordinator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -73,6 +75,7 @@ class NetworkDiscoveryService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var preferencesRepository: GatewayPreferencesRepository
     private lateinit var networkMonitor: NetworkMonitor
+    private var powerManager: PowerManager? = null
 
     private var periodicScanJob: Job? = null
     private var manualScanJob: Job? = null
@@ -84,8 +87,10 @@ class NetworkDiscoveryService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PowerModeCoordinator.init(applicationContext)
         preferencesRepository = GatewayPreferencesRepository.getInstance(applicationContext)
         networkMonitor = NetworkMonitor.getInstance(applicationContext)
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -131,10 +136,22 @@ class NetworkDiscoveryService : Service() {
 
         if (periodicScanJob?.isActive != true) {
             periodicScanJob = serviceScope.launch {
+                var firstCycle = true
                 while (isActive) {
-                    LocalNetworkScanner.runScanCycle(applicationContext)
+                    val screenOn = PowerModeCoordinator.state.value.screenInteractive &&
+                        runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+                    val telemetry = GatewayTelemetryStore.telemetry.value
+                    val hasWork = telemetry.activeConnections > 0 || telemetry.status == GatewayStatus.RUNNING
+                    if (firstCycle || screenOn || hasWork) {
+                        LocalNetworkScanner.runScanCycle(applicationContext)
+                    }
+                    firstCycle = false
+                    if (!screenOn && !hasWork) {
+                        PowerModeCoordinator.awaitAnyWakeup()
+                        continue
+                    }
                     val activeLan = LocalNetworkScanner.state.value.scannedSubnet != null ||
-                        GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING
+                        telemetry.status == GatewayStatus.RUNNING
                     delay(if (activeLan) AUTO_SCAN_ACTIVE_INTERVAL_MS else AUTO_SCAN_IDLE_INTERVAL_MS)
                 }
             }
@@ -155,7 +172,11 @@ class NetworkDiscoveryService : Service() {
             debouncedScanJob?.cancel()
             debouncedScanJob = serviceScope.launch {
                 delay(1_200L)
-                LocalNetworkScanner.runScanCycle(applicationContext)
+                val screenOn = runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+                val telemetry = GatewayTelemetryStore.telemetry.value
+                if (screenOn || telemetry.activeConnections > 0 || telemetry.status == GatewayStatus.RUNNING) {
+                    LocalNetworkScanner.runScanCycle(applicationContext)
+                }
             }
         }
     }

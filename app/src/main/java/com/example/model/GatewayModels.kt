@@ -86,20 +86,6 @@ enum class DohProvider(
         blocksAds = true,
         supportsDnssec = true
     ),
-    MULLVAD(
-        id = "mullvad",
-        displayName = "Mullvad DNS",
-        subtitle = "Strict No-Log • Sweden",
-        url = "https://dns.mullvad.net/dns-query",
-        host = "dns.mullvad.net",
-        bootstrapIps = listOf("194.242.2.2"),
-        jurisdiction = "Sweden / EU",
-        privacySummary = "Privacy-first zero-log resolver with no EDNS Client Subnet leakage and DNSSEC.",
-        noLogging = true,
-        blocksMalware = false,
-        blocksAds = false,
-        supportsDnssec = true
-    ),
     CUSTOM(
         id = "custom",
         displayName = "Custom DoH",
@@ -433,7 +419,10 @@ data class GatewayConfig(
     val dohBackupProvider: DohProvider = DohProvider.QUAD9,
     val idleStandbyMinutes: Int = 0,
     val httpUpstreamPoolMaxTotal: Int = 24,
-    val httpUpstreamPoolIdleTtlSec: Int = 20
+    val httpUpstreamPoolIdleTtlSec: Int = 20,
+    val trustedHotspotAutoHandshakeEnabled: Boolean = false,
+    val trustRelayGateDirectHotspots: Boolean = true,
+    val trustedHotspots: List<TrustedHotspotRule> = emptyList()
 ) {
     companion object {
         const val DEFAULT_HTTP_PORT = 8080
@@ -1238,6 +1227,7 @@ data class ClientTunnelState(
     val isLockdownEnabled: Boolean = false,
     val lockdownRulesEnforced: Boolean = false,
     val isWaitingForHost: Boolean = false,
+    val autoConnectWatchActive: Boolean = false,
     val uptimeSeconds: Long = 0L,
     val statusDetail: String = "Join the Host phone's Wi-Fi Direct or Hotspot, then tap Connect.",
     val errorMessage: String? = null
@@ -1673,6 +1663,59 @@ data class AutoTuningBaselineSnapshot(
     }
 }
 
+@Immutable
+data class TrustedHotspotRule(
+    val ssid: String,
+    val bssid: String? = null,
+    val preferredHostIp: String? = null,
+    val note: String = ""
+) {
+    val normalizedSsid: String
+        get() = ssid.trim()
 
+    val normalizedBssid: String?
+        get() = bssid?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
 
+    val key: String
+        get() = "${normalizedSsid.lowercase()}|${normalizedBssid.orEmpty()}"
+}
 
+enum class TrustedHotspotServiceStatus(val badge: String) {
+    STOPPED("OFF"),
+    SCANNING("SCANNING"),
+    MATCHED("MATCHED"),
+    HANDSHAKING("HANDSHAKE…"),
+    CONNECTED("CONNECTED"),
+    NEEDS_VPN_CONSENT("VPN APPROVAL"),
+    PAUSED_HOST_ACTIVE("HOST ACTIVE")
+}
+
+@Immutable
+data class ObservedWifiNetwork(
+    val ssid: String,
+    val bssid: String? = null,
+    val rssiDbm: Int = -100,
+    val frequencyMhz: Int = 0,
+    val isTrusted: Boolean = false,
+    val isCurrentlyConnected: Boolean = false
+)
+
+@Immutable
+data class TrustedHotspotScannerState(
+    val status: TrustedHotspotServiceStatus = TrustedHotspotServiceStatus.STOPPED,
+    val isEnabled: Boolean = false,
+    val hasWifiScanPermission: Boolean = false,
+    val hasVpnConsent: Boolean = false,
+    val isWifiEnabled: Boolean = true,
+    val currentConnectedSsid: String? = null,
+    val currentConnectedBssid: String? = null,
+    val matchedHotspotSsid: String? = null,
+    val discoveredHostIp: String? = null,
+    val nearbyTrustedCount: Int = 0,
+    val nearbyTotalCount: Int = 0,
+    val nearbyNetworks: List<ObservedWifiNetwork> = emptyList(),
+    val scanCount: Long = 0L,
+    val lastScanMillis: Long? = null,
+    val lastHandshakeMillis: Long? = null,
+    val statusMessage: String = "Auto-Handshake is OFF. Turn on in Settings to scan for trusted hotspots."
+)

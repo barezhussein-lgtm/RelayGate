@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.VpnService
 import android.os.Build
 import android.os.PowerManager
 import androidx.compose.runtime.Immutable
@@ -47,6 +48,7 @@ import com.example.model.HotspotTopologySnapshot
 import com.example.model.InstalledAppEntry
 import com.example.model.LocalProxyHealthState
 import com.example.model.MemoryHealthState
+import com.example.model.MemoryHealthTier
 import com.example.model.NetworkInterfaceInfo
 import com.example.model.NetworkScannerState
 import com.example.model.ProxyHealthStatus
@@ -58,12 +60,16 @@ import com.example.model.SpeedTestState
 import com.example.model.SpeedtestBypassPreset
 import com.example.model.ThemeMode
 import com.example.model.ThroughputProfile
+import com.example.model.TrustedHotspotRule
+import com.example.model.TrustedHotspotScannerState
 import com.example.model.UpstreamVpnProbeState
 import com.example.model.VpnStatusInfo
 import com.example.model.WifiDirectHotspotState
 import com.example.model.ZeroConfigDiagnosticSuiteState
 import com.example.network.AutoTuningEngine
 import com.example.network.AutoTuningInputs
+import com.example.network.DataPlaneEfficiencyState
+import com.example.network.DirectBufferPool
 import com.example.network.DnsPacketParser
 import com.example.network.DohResolver
 import com.example.network.DomainRoutingEngine
@@ -73,12 +79,17 @@ import com.example.network.LocalNetworkScanner
 import com.example.network.LocalProxyHealthMonitor
 import com.example.network.MemoryHealthMonitor
 import com.example.network.NetworkMonitor
+import com.example.network.NioSocketReactor
+import com.example.network.PowerModeCoordinator
+import com.example.network.PowerPostureState
+import com.example.network.ProxyConcurrencyPools
 import com.example.network.ProxySecurityGuard
 import com.example.network.RelayBackpressureController
 import com.example.network.RelayHostDiscovery
 import com.example.network.ServiceReachabilityProbe
 import com.example.network.SocketRelayEngine
 import com.example.network.SpeedTestEngine
+import com.example.network.TrustedHotspotMatcher
 import com.example.network.UpstreamVpnProxyDialer
 import com.example.network.WifiDirectHotspotManager
 import com.example.network.ZeroConfigAutoDetectEngine
@@ -87,9 +98,13 @@ import com.example.service.AutoDetectEngineService
 import com.example.service.ClientProxyVpnService
 import com.example.service.NetworkDiscoveryService
 import com.example.service.ProxyGatewayService
+import com.example.service.TrustedHotspotHandshakeService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,6 +113,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
@@ -160,8 +176,14 @@ data class GatewayUiState(
 class GatewayViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repo = GatewayPreferencesRepository.getInstance(application.applicationContext)
-    private val auditRepo = AuditLogRepository.getInstance(application.applicationContext).also {
-        GatewayTelemetryStore.attachAuditRepository(it)
+    private val auditRepoLazy = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AuditLogRepository.getInstance(application.applicationContext)
+    }
+    private val auditRepo: AuditLogRepository
+        get() = auditRepoLazy.value
+
+    init {
+        GatewayTelemetryStore.attachAuditRepositoryProvider { auditRepoLazy.value }
     }
     private val networkMonitor = NetworkMonitor.getInstance(application.applicationContext).apply {
         retainMonitoring()
@@ -211,9 +233,12 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     val clientTunnelState: StateFlow<ClientTunnelState> = ClientProxyVpnService.state
     val hotspotTopology: StateFlow<HotspotTopologySnapshot> = ZeroConfigAutoDetectEngine.state
     val autoDetectScanResult: StateFlow<AutoDetectScanResult> = AutoDetectEngineService.scanResult
+    val trustedHotspotState: StateFlow<TrustedHotspotScannerState> = TrustedHotspotHandshakeService.state
 
     private val _installedApps = MutableStateFlow<List<InstalledAppEntry>>(emptyList())
     val installedApps: StateFlow<List<InstalledAppEntry>> = _installedApps.asStateFlow()
+    private var installedAppsLastLoadedMs: Long = 0L
+    private var installedAppsJob: Job? = null
 
     private val _zeroConfigDiagnostics = MutableStateFlow(ZeroConfigDiagnosticSuiteState())
     val zeroConfigDiagnostics: StateFlow<ZeroConfigDiagnosticSuiteState> = _zeroConfigDiagnostics.asStateFlow()
@@ -227,6 +252,9 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     val serviceReachabilityState: StateFlow<ServiceReachabilityState> = _serviceReachabilityState.asStateFlow()
     private var serviceReachabilityJob: Job? = null
     private var hostScanJob: Job? = null
+    private val clientDiscoveryWakeup = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private var lastAutoConnectAttemptMs: Long = 0L
+    private var lastAutoConnectCandidateKey: String? = null
 
     private val _proxyHealthState = MutableStateFlow(LocalProxyHealthState())
     val proxyHealthState: StateFlow<LocalProxyHealthState> = _proxyHealthState.asStateFlow()
@@ -235,14 +263,32 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     private val _autoTuningState = MutableStateFlow(AutoTuningStatusState())
     val autoTuningState: StateFlow<AutoTuningStatusState> = _autoTuningState.asStateFlow()
     private var autoTuningJob: Job? = null
+    private val autoTuningWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
     private val autoTuningMutex = Mutex()
     private var lastAutoTuneMutationMs: Long = 0L
     private var lastAutoTuneDohBenchMs: Long = 0L
     private var lastAutoTuneDohSwitchMs: Long = 0L
     private var lastAutoTuneMtuStepDownMs: Long = 0L
     private var cachedAutoTuneDohLatencies: Map<DohProvider, Long> = emptyMap()
+    private var cachedBaselineRaw: String? = null
+    private var cachedBaselineObj: AutoTuningBaselineSnapshot? = null
     private var ewmaClientLatencyMs: Double? = null
     private var consecutiveHighRttSamples: Int = 0
+
+    private fun resolveCachedBaseline(raw: String?): AutoTuningBaselineSnapshot? {
+        if (raw.isNullOrBlank()) {
+            cachedBaselineRaw = null
+            cachedBaselineObj = null
+            return null
+        }
+        if (raw == cachedBaselineRaw && cachedBaselineObj != null) {
+            return cachedBaselineObj
+        }
+        val parsed = AutoTuningBaselineSnapshot.deserialize(raw)
+        cachedBaselineRaw = raw
+        cachedBaselineObj = parsed
+        return parsed
+    }
 
     /**
      * Isolated theme flow so MainActivity's root MaterialTheme does not recompose
@@ -274,6 +320,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         )
 
     init {
+        PowerModeCoordinator.init(application)
         viewModelScope.launch {
             repo.configFlow.collect { latestConfigSnapshot = it }
         }
@@ -287,7 +334,9 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 profile = savedConfig.throughputProfile,
                 priorities = savedConfig.clientPriorities
             )
-            MemoryHealthMonitor.sampleNow()
+            withContext(Dispatchers.Default) {
+                MemoryHealthMonitor.sampleNow()
+            }
             GatewayTelemetryStore.loopbackIsolationEnabled = savedConfig.loopbackIsolationEnabled
             GatewayTelemetryStore.auditLoggingEnabled = savedConfig.auditLoggingEnabled
             val appCtx = getApplication<Application>().applicationContext
@@ -300,6 +349,11 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 NetworkDiscoveryService.startScanning(appCtx)
             } else {
                 NetworkDiscoveryService.stopScanning(appCtx)
+            }
+            if (savedConfig.trustedHotspotAutoHandshakeEnabled) {
+                TrustedHotspotHandshakeService.startService(appCtx, "app_launch")
+            } else {
+                TrustedHotspotHandshakeService.stopService(appCtx)
             }
             val restoredBaseline = AutoTuningBaselineSnapshot.deserialize(savedConfig.autoTuningBaselineRaw)
             if (savedConfig.autoTuningEnabled) {
@@ -315,22 +369,63 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         }
         startReactiveTopologyObserver()
         startPeriodicLocalProxyHealthMonitor()
+        startClientBackgroundHostDiscoveryLoop()
     }
+
+    private data class TopologyConfigKey(
+        val appRole: AppRole,
+        val bindAddress: String,
+        val zeroConfigEnabled: Boolean,
+        val httpEnabled: Boolean,
+        val socksEnabled: Boolean,
+        val dnsEnabled: Boolean,
+        val httpPort: Int,
+        val socksPort: Int,
+        val dnsPort: Int,
+        val bindOutboundToVpn: Boolean,
+        val requireVpnKillSwitch: Boolean,
+        val upstreamVpnProxyEnabled: Boolean,
+        val upstreamVpnHost: String,
+        val upstreamVpnSocksPort: Int?,
+        val upstreamVpnHttpPort: Int?
+    )
 
     /**
      * Event-driven Auto-Detect coordinator that keeps [hotspotTopology] synchronized whenever the
-     * host VPN, Hotspot/Wi-Fi Direct interface, Gateway running state, or config changes.
+     * host VPN, Hotspot/Wi-Fi Direct interface, Gateway running state, or topology config changes.
      */
     private fun startReactiveTopologyObserver() {
         viewModelScope.launch {
+            val topologyConfigFlow = repo.configFlow.distinctUntilChangedBy { cfg ->
+                TopologyConfigKey(
+                    appRole = cfg.appRole,
+                    bindAddress = cfg.bindAddress,
+                    zeroConfigEnabled = cfg.zeroConfigEnabled,
+                    httpEnabled = cfg.httpEnabled,
+                    socksEnabled = cfg.socksEnabled,
+                    dnsEnabled = cfg.dnsEnabled,
+                    httpPort = cfg.httpPort,
+                    socksPort = cfg.socksPort,
+                    dnsPort = cfg.dnsPort,
+                    bindOutboundToVpn = cfg.bindOutboundToVpn,
+                    requireVpnKillSwitch = cfg.requireVpnKillSwitch,
+                    upstreamVpnProxyEnabled = cfg.upstreamVpnProxyEnabled,
+                    upstreamVpnHost = cfg.upstreamVpnHost,
+                    upstreamVpnSocksPort = cfg.upstreamVpnSocksPort,
+                    upstreamVpnHttpPort = cfg.upstreamVpnHttpPort
+                )
+            }
             combine(
-                repo.configFlow,
+                topologyConfigFlow,
                 GatewayTelemetryStore.telemetry.map { it.status }.distinctUntilChanged(),
                 networkMonitor.vpnStatus,
                 networkMonitor.interfaces,
                 WifiDirectHotspotManager.state
             ) { config, status, vpn, ifaces, wd ->
                 val gatewayRunning = status == GatewayStatus.RUNNING
+                if (config.appRole == AppRole.CLIENT && !gatewayRunning) {
+                    return@combine
+                }
                 val lanIp = if (config.bindAddress == "0.0.0.0" && wd.isActive) {
                     wd.groupOwnerIp
                 } else {
@@ -405,10 +500,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                         },
                         detectedInterface = detectedIface
                     )
-                    // Wait without polling CPU until Config toggle or Gateway state changes
-                    withTimeoutOrNull(30_000L) {
-                        wakeSignals.first()
-                    }
+                    // Suspend without timer polling until Config toggle or Gateway state changes
+                    wakeSignals.first()
                     continue
                 }
 
@@ -470,26 +563,156 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         healthCheckWakeup.tryEmit(Unit)
     }
 
-    val auditUiState: StateFlow<AuditUiState> = combine(
-        _auditRange,
-        auditRepo.vaultSummary,
-        auditRepo.recentEvents,
-        _auditRange.flatMapLatest { range -> auditRepo.observeVolumeTrends(range) },
-        combine(_auditIntegrity, _auditVerifying) { res, loading -> res to loading }
-    ) { range, summary, events, trends, integrityPair ->
-        AuditUiState(
-            selectedRange = range,
-            summary = summary,
-            events = events,
-            volumeTrends = trends,
-            integrityResult = integrityPair.first,
-            isVerifying = integrityPair.second
+    /**
+     * Keeps Client Mode discovered Host list updated in the background when disconnected and
+     * automatically connects when a compatible Host Gateway appears (unless manually paused).
+     */
+    private fun startClientBackgroundHostDiscoveryLoop() {
+        val ctx = getApplication<Application>().applicationContext
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        viewModelScope.launch {
+            val wakeSignals = merge(
+                repo.configFlow
+                    .map { Triple(it.appRole, it.clientAutoReconnect, it.clientPortSelection) }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .map { Unit },
+                GatewayTelemetryStore.telemetry
+                    .map { it.status == GatewayStatus.RUNNING || it.status == GatewayStatus.STARTING }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .map { Unit },
+                networkMonitor.interfaces.drop(1).map { Unit },
+                ClientProxyVpnService.state
+                    .map { it.status to it.autoConnectWatchActive }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .map { Unit },
+                PowerModeCoordinator.wakeEvents.map { Unit },
+                clientDiscoveryWakeup
+            )
+
+            while (isActive) {
+                val cfg = repo.configFlow.first()
+                val gwStatus = GatewayTelemetryStore.telemetry.value.status
+                val tunnel = ClientProxyVpnService.state.value
+                val tunnelBusyOrWatching = tunnel.isConnected ||
+                    tunnel.status == ClientTunnelStatus.CONNECTING ||
+                    tunnel.isReconnecting ||
+                    tunnel.isWaitingForHost ||
+                    tunnel.autoConnectWatchActive
+
+                if (cfg.appRole != AppRole.CLIENT ||
+                    gwStatus == GatewayStatus.RUNNING ||
+                    gwStatus == GatewayStatus.STARTING ||
+                    tunnelBusyOrWatching
+                ) {
+                    wakeSignals.first()
+                    continue
+                }
+
+                val hasLan = networkMonitor.interfaces.value.isNotEmpty() ||
+                    WifiDirectHotspotManager.state.value.isActive
+                val isInteractive = PowerModeCoordinator.state.value.screenInteractive &&
+                    (pm?.isInteractive ?: true)
+
+                if (hasLan) {
+                    if (hostScanJob?.isActive != true) {
+                        val found = runCatching {
+                            RelayHostDiscovery.discoverHosts(
+                                context = ctx,
+                                lastSavedHostIp = cfg.lastClientHostIp,
+                                defaultHttpPort = cfg.lastClientHttpPort,
+                                defaultSocksPort = cfg.lastClientSocksPort,
+                                defaultDnsPort = cfg.lastClientDnsPort,
+                                protectSocket = ClientProxyVpnService::protectControlSocket,
+                                protectDatagram = ClientProxyVpnService::protectControlDatagram
+                            )
+                        }.getOrNull()
+
+                        if (found != null) {
+                            val latestTunnel = ClientProxyVpnService.state.value
+                            val stillIdle = !latestTunnel.isConnected &&
+                                latestTunnel.status != ClientTunnelStatus.CONNECTING &&
+                                !latestTunnel.isReconnecting &&
+                                !latestTunnel.isWaitingForHost &&
+                                !latestTunnel.autoConnectWatchActive
+                            if (stillIdle && hostScanJob?.isActive != true) {
+                                ClientProxyVpnService.updateDiscoveredHosts(
+                                    hosts = found,
+                                    isScanning = false
+                                )
+                            }
+
+                            val latestCfg = repo.configFlow.first()
+                            val gwStillOff = GatewayTelemetryStore.telemetry.value.status.let {
+                                it != GatewayStatus.RUNNING && it != GatewayStatus.STARTING
+                            }
+                            if (stillIdle &&
+                                latestCfg.appRole == AppRole.CLIENT &&
+                                gwStillOff &&
+                                latestCfg.clientAutoReconnect &&
+                                !ClientProxyVpnService.wasDisconnectedManually()
+                            ) {
+                                val candidate = found.firstOrNull { !it.hasBlockingIssueFor(latestCfg.clientPortSelection) }
+                                if (candidate != null) {
+                                    val nowMs = System.currentTimeMillis()
+                                    val cooldownOk = candidate.key != lastAutoConnectCandidateKey ||
+                                        (nowMs - lastAutoConnectAttemptMs) >= 4_000L
+                                    val hasVpnPermission = runCatching { VpnService.prepare(ctx) == null }.getOrDefault(false)
+                                    if (cooldownOk && hasVpnPermission) {
+                                        lastAutoConnectCandidateKey = candidate.key
+                                        lastAutoConnectAttemptMs = nowMs
+                                        connectClientTunnel(candidate)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val curHosts = ClientProxyVpnService.state.value.discoveredHosts
+                    if (curHosts.isNotEmpty()) {
+                        ClientProxyVpnService.updateDiscoveredHosts(hosts = emptyList(), isScanning = false)
+                    }
+                }
+
+                if (!hasLan && !isInteractive) {
+                    // Event-driven deep wait when screen is off and offline: wake on Wi-Fi or SCREEN_ON
+                    wakeSignals.first()
+                } else {
+                    val waitMs = when {
+                        !hasLan -> 30_000L
+                        !isInteractive -> 25_000L
+                        else -> 6_000L
+                    }
+                    withTimeoutOrNull(waitMs) { wakeSignals.first() }
+                }
+            }
+        }
+    }
+
+    val auditUiState: StateFlow<AuditUiState> by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        combine(
+            _auditRange,
+            auditRepo.vaultSummary,
+            auditRepo.recentEvents,
+            _auditRange.flatMapLatest { range -> auditRepo.observeVolumeTrends(range) },
+            combine(_auditIntegrity, _auditVerifying) { res, loading -> res to loading }
+        ) { range, summary, events, trends, integrityPair ->
+            AuditUiState(
+                selectedRange = range,
+                summary = summary,
+                events = events,
+                volumeTrends = trends,
+                integrityResult = integrityPair.first,
+                isVerifying = integrityPair.second
+            )
+        }.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = AuditUiState()
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = AuditUiState()
-    )
+    }
 
     private data class ExtraState(
         val lookupLoading: Boolean,
@@ -647,6 +870,150 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         val clientPriorities: Map<String, ClientPriority>
     )
 
+    private data class LanIpCacheKey(
+        val bindAddress: String,
+        val interfaces: List<NetworkInterfaceInfo>,
+        val wifiDirectActive: Boolean,
+        val groupOwnerIp: String
+    )
+
+    @Immutable
+    data class GatewayLiveMetrics(
+        val status: GatewayStatus = GatewayStatus.STOPPED,
+        val uptimeSeconds: Long = 0L,
+        val activeConnections: Int = 0,
+        val clientCount: Int = 0,
+        val currentDownBps: Long = 0L,
+        val currentUpBps: Long = 0L,
+        val totalBytesDown: Long = 0L,
+        val totalBytesUp: Long = 0L,
+        val avgTunnelLatencyMs: Long = 0L,
+        val avgDnsLatencyMs: Long = 0L,
+        val throughputHistory: List<com.example.model.ThroughputSample> = emptyList(),
+        val dnsQueriesTotal: Long = 0L,
+        val dnsCacheHits: Long = 0L,
+        val dnsCacheEntries: Int = 0,
+        val blockedCount: Long = 0L,
+        val qosSnapshot: com.example.model.QosTelemetrySnapshot = com.example.model.QosTelemetrySnapshot()
+    )
+
+    private data class GatewayStaticBridgeFlags(
+        val status: GatewayStatus,
+        val errorMessage: String?,
+        val httpRunning: Boolean,
+        val socksRunning: Boolean,
+        val dnsRunning: Boolean
+    )
+
+    val powerPostureState: StateFlow<PowerPostureState> = PowerModeCoordinator.state
+
+    val dataPlaneEfficiencyState: StateFlow<DataPlaneEfficiencyState> = combine(
+        GatewayTelemetryStore.telemetry.map { Triple(it.httpPoolActiveCount, it.httpPoolHitRatePercent, it.activeConnections) }.distinctUntilChanged(),
+        ClientProxyVpnService.state.map { it.activeTcpSessions }.distinctUntilChanged()
+    ) { (httpPoolActive, httpPoolHitPct, _), _ ->
+        val poolStats = DirectBufferPool.stats()
+        DataPlaneEfficiencyState(
+            nioActiveSessions = NioSocketReactor.shared.activeSessionCount(),
+            nioTotalSessions = NioSocketReactor.shared.totalSessionsStarted(),
+            directPoolAvailable = poolStats.totalAvailable,
+            directPoolInUse = poolStats.totalInUse,
+            directPoolHitRatePercent = poolStats.hitRatePercent,
+            httpPoolActive = httpPoolActive,
+            httpPoolHitRatePercent = httpPoolHitPct
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = DataPlaneEfficiencyState()
+        )
+
+    val gatewayLiveMetricsState: StateFlow<GatewayLiveMetrics> = GatewayTelemetryStore.telemetry
+        .map { t ->
+            GatewayLiveMetrics(
+                status = t.status,
+                uptimeSeconds = t.uptimeSeconds,
+                activeConnections = t.activeConnections,
+                clientCount = t.clients.size,
+                currentDownBps = t.currentDownBps,
+                currentUpBps = t.currentUpBps,
+                totalBytesDown = t.totalBytesDown,
+                totalBytesUp = t.totalBytesUp,
+                avgTunnelLatencyMs = t.avgTunnelLatencyMs,
+                avgDnsLatencyMs = t.avgDnsLatencyMs,
+                throughputHistory = t.throughputHistory,
+                dnsQueriesTotal = t.dnsQueriesTotal,
+                dnsCacheHits = t.dnsCacheHits,
+                dnsCacheEntries = t.dnsCacheEntries,
+                blockedCount = t.blockedCount,
+                qosSnapshot = t.qosSnapshot
+            )
+        }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = GatewayLiveMetrics()
+        )
+
+    private var staticLanIpKey: LanIpCacheKey? = null
+    private var staticResolvedLanIp: String = "192.168.43.1"
+
+    /**
+     * Config + network + bridge status slice isolated from 1 Hz throughput/uptime ticks so
+     * [GatewayScreen] static bridge cards never recompose every second during active transfers.
+     */
+    val gatewayStaticUiState: StateFlow<GatewayUiState> = combine(
+        repo.configFlow,
+        GatewayTelemetryStore.telemetry
+            .map { GatewayStaticBridgeFlags(it.status, it.errorMessage, it.httpRunning, it.socksRunning, it.dnsRunning) }
+            .distinctUntilChanged(),
+        networkSnapshotFlow
+    ) { config, bridgeFlags, netSnap ->
+        val (vpn, ifaces, wdState) = netSnap
+        val lanIpKey = LanIpCacheKey(
+            bindAddress = config.bindAddress,
+            interfaces = ifaces,
+            wifiDirectActive = wdState.isActive,
+            groupOwnerIp = wdState.groupOwnerIp
+        )
+        val lanIp = if (lanIpKey == staticLanIpKey) {
+            staticResolvedLanIp
+        } else {
+            val computed = if (config.bindAddress == "0.0.0.0" && wdState.isActive) {
+                wdState.groupOwnerIp
+            } else {
+                networkMonitor.resolvePreferredLanIp(config.bindAddress)
+            }
+            staticLanIpKey = lanIpKey
+            staticResolvedLanIp = computed
+            computed
+        }
+        GatewayUiState(
+            config = config,
+            telemetry = GatewayTelemetry(
+                status = bridgeFlags.status,
+                errorMessage = bridgeFlags.errorMessage,
+                httpRunning = bridgeFlags.httpRunning,
+                socksRunning = bridgeFlags.socksRunning,
+                dnsRunning = bridgeFlags.dnsRunning
+            ),
+            vpnStatus = vpn,
+            interfaces = ifaces,
+            displayLanIp = lanIp
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = GatewayUiState()
+        )
+
+    private var lastLanIpKey: LanIpCacheKey? = null
+    private var lastResolvedLanIp: String = "192.168.43.1"
+
     private var lastEnrichmentKey: ClientEnrichmentKey? = null
     private var lastEnrichedClients: List<com.example.model.ConnectedClient> = emptyList()
 
@@ -657,10 +1024,23 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         extraFlow
     ) { config, telemetry, netSnap, extra ->
         val (vpn, ifaces, wdState) = netSnap
-        val lanIp = if (config.bindAddress == "0.0.0.0" && wdState.isActive) {
-            wdState.groupOwnerIp
+        val lanIpKey = LanIpCacheKey(
+            bindAddress = config.bindAddress,
+            interfaces = ifaces,
+            wifiDirectActive = wdState.isActive,
+            groupOwnerIp = wdState.groupOwnerIp
+        )
+        val lanIp = if (lanIpKey == lastLanIpKey) {
+            lastResolvedLanIp
         } else {
-            networkMonitor.resolvePreferredLanIp(config.bindAddress)
+            val computed = if (config.bindAddress == "0.0.0.0" && wdState.isActive) {
+                wdState.groupOwnerIp
+            } else {
+                networkMonitor.resolvePreferredLanIp(config.bindAddress)
+            }
+            lastLanIpKey = lanIpKey
+            lastResolvedLanIp = computed
+            computed
         }
         // Memoize access-control & priority enrichment so unchanged client/rule snapshots skip re-evaluation
         val enrichedClients = if (telemetry.clients.isEmpty()) {
@@ -745,6 +1125,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val committed = repo.updateConfig { it.copy(appRole = role) }
             if (role == AppRole.CLIENT) {
+                ClientProxyVpnService.clearManualDisconnectFlag()
                 // Stop Host servers, background LAN scanner, & Wi-Fi Direct AP cleanly when switching into Client Mode
                 val gwStatus = GatewayTelemetryStore.telemetry.value.status
                 if (gwStatus == GatewayStatus.RUNNING || gwStatus == GatewayStatus.STARTING) {
@@ -756,11 +1137,14 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 NetworkDiscoveryService.stopScanning(ctx)
                 AutoDetectEngineService.stopEngine(ctx)
                 scanForRelayHosts()
+                clientDiscoveryWakeup.tryEmit(Unit)
             } else {
-                // Stop Client VPN tunnel cleanly when switching back to Host Gateway mode
+                // Stop Client VPN tunnel & background host watch cleanly when switching back to Host Gateway mode
                 val clientState = ClientProxyVpnService.state.value
                 if (clientState.isConnected || clientState.status == ClientTunnelStatus.CONNECTING) {
                     ClientProxyVpnService.stopTunnel(ctx)
+                } else if (clientState.autoConnectWatchActive) {
+                    ClientProxyVpnService.stopBackgroundWatch(ctx)
                 }
                 if (committed.zeroConfigEnabled) {
                     AutoDetectEngineService.startEngine(ctx)
@@ -970,10 +1354,25 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun loadInstalledLaunchableApps() {
+    fun loadInstalledLaunchableApps() = loadInstalledLaunchableApps(forceRefresh = false)
+
+    fun loadInstalledLaunchableApps(forceRefresh: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh &&
+            _installedApps.value.isNotEmpty() &&
+            (now - installedAppsLastLoadedMs) < 60_000L
+        ) {
+            return
+        }
+        if (!forceRefresh && installedAppsJob?.isActive == true) {
+            return
+        }
+        if (forceRefresh) {
+            installedAppsJob?.cancel()
+        }
         val ctx = getApplication<Application>().applicationContext
         val selfPkg = ctx.packageName
-        viewModelScope.launch(Dispatchers.IO) {
+        installedAppsJob = viewModelScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
             val pm = ctx.packageManager
             val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
                 addCategory(Intent.CATEGORY_LAUNCHER)
@@ -1011,6 +1410,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 .sortedBy { it.appName.lowercase() }
 
             _installedApps.value = entries
+            installedAppsLastLoadedMs = System.currentTimeMillis()
         }
     }
 
@@ -1091,10 +1491,19 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setClientAutoReconnect(enabled: Boolean, onResult: (String) -> Unit = {}) {
+        val ctx = getApplication<Application>().applicationContext
+        if (enabled) {
+            ClientProxyVpnService.clearManualDisconnectFlag()
+        } else {
+            ClientProxyVpnService.stopBackgroundWatch(ctx)
+        }
         updateClientDataSettings(
             onResult = onResult,
             feedbackMessage = if (enabled) "Auto-Reconnect watchdog enabled" else "Auto-Reconnect paused"
         ) { it.copy(clientAutoReconnect = enabled) }
+        if (enabled) {
+            clientDiscoveryWakeup.tryEmit(Unit)
+        }
     }
 
     fun setClientQuicFastFailover(enabled: Boolean, onResult: (String) -> Unit = {}) {
@@ -1152,6 +1561,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
 
     fun connectClientTunnel(host: DiscoveredRelayHost) {
         val ctx = getApplication<Application>().applicationContext
+        ClientProxyVpnService.clearManualDisconnectFlag()
         viewModelScope.launch {
             val cfg = repo.configFlow.first()
             val ports = cfg.clientPortSelection
@@ -1177,6 +1587,12 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     fun disconnectClientTunnel() {
         val ctx = getApplication<Application>().applicationContext
         ClientProxyVpnService.stopTunnel(ctx)
+    }
+
+    fun stopClientBackgroundWatch(onResult: (String) -> Unit = {}) {
+        val ctx = getApplication<Application>().applicationContext
+        ClientProxyVpnService.stopBackgroundWatch(ctx, markManual = true)
+        onResult("Stopped background host scan")
     }
 
     fun verifyManualRelayHost(
@@ -1543,7 +1959,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                     autoTuningEnabled = false,
                     autoTuningBaselineRaw = null,
                     dohBackupFailoverEnabled = false,
-                    idleStandbyMinutes = 0
+                    idleStandbyMinutes = 0,
+                    trustedHotspotAutoHandshakeEnabled = false
                 )
             }
             _autoTuningState.value = AutoTuningStatusState(
@@ -1561,6 +1978,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
             )
             AutoDetectEngineService.stopEngine(ctx)
             NetworkDiscoveryService.stopScanning(ctx)
+            TrustedHotspotHandshakeService.stopService(ctx)
             healthCheckWakeup.tryEmit(Unit)
             if (GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING) {
                 ProxyGatewayService.syncZeroConfig(ctx)
@@ -1614,6 +2032,118 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setTrustedHotspotAutoHandshakeEnabled(
+        enabled: Boolean,
+        onResult: (String) -> Unit = {}
+    ) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            repo.updateConfig { it.copy(trustedHotspotAutoHandshakeEnabled = enabled) }
+            if (enabled) {
+                TrustedHotspotHandshakeService.startService(ctx, "settings_toggle")
+                GatewayTelemetryStore.recordPolicyAuditEvent(
+                    target = "Trusted Hotspot Auto-Handshake",
+                    detail = "Enabled continuous Wi-Fi scanning & automatic RelayGate proxy handshake"
+                )
+                onResult("Trusted Hotspot Auto-Handshake turned ON")
+            } else {
+                TrustedHotspotHandshakeService.stopService(ctx)
+                GatewayTelemetryStore.recordPolicyAuditEvent(
+                    target = "Trusted Hotspot Auto-Handshake",
+                    detail = "Turned OFF background trusted hotspot scanning"
+                )
+                onResult("Trusted Hotspot Auto-Handshake turned OFF")
+            }
+        }
+    }
+
+    fun setTrustRelayGateDirectHotspots(
+        enabled: Boolean,
+        onResult: (String) -> Unit = {}
+    ) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val committed = repo.updateConfig { it.copy(trustRelayGateDirectHotspots = enabled) }
+            if (committed.trustedHotspotAutoHandshakeEnabled) {
+                TrustedHotspotHandshakeService.triggerScanNow(ctx, "direct_prefix_rule_updated")
+            }
+            onResult(
+                if (enabled) "Auto-trust enabled for RelayGate Wi-Fi Direct (DIRECT-RG-*)"
+                else "Auto-trust disabled for DIRECT-RG-* hotspots"
+            )
+        }
+    }
+
+    fun addTrustedHotspot(
+        rawSsid: String,
+        rawBssid: String? = null,
+        rawPreferredHostIp: String? = null,
+        note: String = "",
+        onResult: (String) -> Unit = {}
+    ) {
+        val (rule, error) = TrustedHotspotMatcher.validateAndBuildRule(
+            rawSsid = rawSsid,
+            rawBssid = rawBssid,
+            rawPreferredHostIp = rawPreferredHostIp,
+            note = note
+        )
+        if (rule == null) {
+            onResult(error ?: "Invalid hotspot SSID")
+            return
+        }
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val committed = repo.updateConfig { cfg ->
+                val withoutDup = cfg.trustedHotspots.filterNot { it.key == rule.key }
+                cfg.copy(
+                    trustedHotspots = (withoutDup + rule)
+                        .sortedBy { it.normalizedSsid.lowercase() }
+                )
+            }
+            GatewayTelemetryStore.recordPolicyAuditEvent(
+                target = "Trusted Hotspot Added",
+                detail = "Added trusted hotspot ${rule.normalizedSsid}${rule.normalizedBssid?.let { " ($it)" }.orEmpty()}"
+            )
+            if (committed.trustedHotspotAutoHandshakeEnabled) {
+                TrustedHotspotHandshakeService.triggerScanNow(ctx, "trusted_hotspot_added")
+            }
+            onResult("Trusted hotspot saved: ${rule.normalizedSsid}")
+        }
+    }
+
+    fun removeTrustedHotspot(
+        rule: TrustedHotspotRule,
+        onResult: (String) -> Unit = {}
+    ) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val committed = repo.updateConfig { cfg ->
+                cfg.copy(trustedHotspots = cfg.trustedHotspots.filterNot { it.key == rule.key })
+            }
+            GatewayTelemetryStore.recordPolicyAuditEvent(
+                target = "Trusted Hotspot Removed",
+                detail = "Removed trusted hotspot ${rule.normalizedSsid}"
+            )
+            if (committed.trustedHotspotAutoHandshakeEnabled) {
+                TrustedHotspotHandshakeService.triggerScanNow(ctx, "trusted_hotspot_removed")
+            }
+            onResult("Removed trusted hotspot: ${rule.normalizedSsid}")
+        }
+    }
+
+    fun triggerTrustedHotspotScanNow(onResult: (String) -> Unit = {}) {
+        val ctx = getApplication<Application>().applicationContext
+        viewModelScope.launch {
+            val cfg = repo.configFlow.first()
+            if (!cfg.trustedHotspotAutoHandshakeEnabled) {
+                onResult("Turn ON Trusted Hotspot Auto-Handshake first to scan Wi-Fi networks.")
+                return@launch
+            }
+            TrustedHotspotHandshakeService.triggerScanNow(ctx, "manual_scan")
+            onResult("Scanning nearby Wi-Fi networks for trusted hotspots…")
+        }
+    }
+
     fun setAutoTuningEnabled(enabled: Boolean, onResult: (String) -> Unit = {}) {
         viewModelScope.launch {
             if (enabled) {
@@ -1652,15 +2182,17 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 var restoredSnapshot = false
                 autoTuningMutex.withLock {
                     val current = repo.configFlow.first()
-                    val baseline = AutoTuningBaselineSnapshot.deserialize(current.autoTuningBaselineRaw)
+                    val baseline = resolveCachedBaseline(current.autoTuningBaselineRaw)
                     val restored = repo.updateConfig { cfg ->
-                        val base = AutoTuningBaselineSnapshot.deserialize(cfg.autoTuningBaselineRaw)
+                        val base = resolveCachedBaseline(cfg.autoTuningBaselineRaw)
                         val applied = base?.restoreOnto(cfg) ?: cfg
                         applied.copy(
                             autoTuningEnabled = false,
                             autoTuningBaselineRaw = null
                         )
                     }
+                    cachedBaselineRaw = null
+                    cachedBaselineObj = null
                     restoredSnapshot = baseline != null
                     applyRuntimeSyncFromConfig(prevCfg = current, updatedCfg = restored)
                     _autoTuningState.value = AutoTuningStatusState(
@@ -1750,19 +2282,66 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     private fun startAutoTuningLoop(runImmediately: Boolean = false) {
         autoTuningJob?.cancel()
         autoTuningJob = viewModelScope.launch {
-            if (runImmediately) {
-                runAutoTuningPass(forceImmediate = true, includeDohBenchmark = true)
+            // Wake the tuning loop immediately on link/tunnel/screen transitions or memory pressure
+            val wakeObserverJob = launch {
+                merge(
+                    GatewayTelemetryStore.telemetry.map { it.status == GatewayStatus.RUNNING }.distinctUntilChanged().drop(1).map { Unit },
+                    ClientProxyVpnService.state.map { it.isConnected }.distinctUntilChanged().drop(1).map { Unit },
+                    MemoryHealthMonitor.state.map { it.tier == MemoryHealthTier.PRESSURE }.distinctUntilChanged().drop(1).map { Unit },
+                    PowerModeCoordinator.wakeEvents.map { Unit }
+                ).collect {
+                    autoTuningWakeChannel.trySend(Unit)
+                }
             }
-            while (isActive) {
-                val loopDelayMs = _autoTuningState.value.recommendedIntervalMs
-                    .coerceIn(AutoTuningEngine.FAST_LOOP_INTERVAL_MS, AutoTuningEngine.IDLE_LOOP_INTERVAL_MS)
-                delay(loopDelayMs)
-                val cfg = repo.configFlow.first()
-                if (!cfg.autoTuningEnabled) break
-                val now = System.currentTimeMillis()
-                val dueForDohBench = cfg.autoTuneDohProvider &&
-                    (lastAutoTuneDohBenchMs == 0L || (now - lastAutoTuneDohBenchMs) >= AutoTuningEngine.DOH_BENCHMARK_INTERVAL_MS)
-                runAutoTuningPass(forceImmediate = false, includeDohBenchmark = dueForDohBench)
+            try {
+                if (runImmediately) {
+                    runAutoTuningPass(forceImmediate = true, includeDohBenchmark = true)
+                }
+                while (isActive) {
+                    val interactive = PowerModeCoordinator.state.value.screenInteractive && isScreenInteractive()
+                    val gwRunning = GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING
+                    val clientConn = ClientProxyVpnService.state.value.isConnected
+                    val wokenEarly = if (!interactive && !gwRunning && !clientConn) {
+                        // Deep screen-off standby: suspend until SCREEN_ON or gateway/client activity
+                        autoTuningWakeChannel.receive()
+                        true
+                    } else {
+                        val loopDelayMs = _autoTuningState.value.recommendedIntervalMs
+                            .coerceIn(AutoTuningEngine.FAST_LOOP_INTERVAL_MS, AutoTuningEngine.IDLE_SCREEN_OFF_INTERVAL_MS)
+                        withTimeoutOrNull(loopDelayMs) {
+                            autoTuningWakeChannel.receive()
+                        } != null
+                    }
+                    val cfg = repo.configFlow.first()
+                    if (!cfg.autoTuningEnabled) break
+                    val now = System.currentTimeMillis()
+                    val telemetry = GatewayTelemetryStore.telemetry.value
+                    val tunnel = ClientProxyVpnService.state.value
+                    val liveInteractive = PowerModeCoordinator.state.value.screenInteractive && isScreenInteractive()
+                    val probeInputs = AutoTuningInputs(
+                        config = cfg,
+                        gatewayRunning = telemetry.status == GatewayStatus.RUNNING,
+                        activeClientCount = telemetry.clients.size,
+                        currentTotalBps = telemetry.currentUpBps + telemetry.currentDownBps,
+                        clientTunnelConnected = tunnel.isConnected,
+                        isScreenInteractive = liveInteractive,
+                        nowMs = now
+                    )
+                    if (!liveInteractive && !probeInputs.gatewayRunning && !probeInputs.clientTunnelConnected) {
+                        continue
+                    }
+                    val dueForDohBench = AutoTuningEngine.shouldRunDohBenchmark(
+                        inputs = probeInputs,
+                        lastDohBenchMs = lastAutoTuneDohBenchMs,
+                        nowMs = now
+                    )
+                    runAutoTuningPass(
+                        forceImmediate = wokenEarly,
+                        includeDohBenchmark = dueForDohBench
+                    )
+                }
+            } finally {
+                wakeObserverJob.cancel()
             }
         }
     }
@@ -1812,7 +2391,8 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
         val vpn = networkMonitor.vpnStatus.value
         val proxyHealth = _proxyHealthState.value
         val clientTunnel = ClientProxyVpnService.state.value
-        val baseline = AutoTuningBaselineSnapshot.deserialize(cfg.autoTuningBaselineRaw)
+        val baseline = resolveCachedBaseline(cfg.autoTuningBaselineRaw)
+        val screenInteractive = isScreenInteractive()
 
         val rawClientRtt = clientTunnel.hostLatencyMs
         if (rawClientRtt != null && rawClientRtt > 0L) {
@@ -1847,6 +2427,7 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 httpPoolActiveCount = telemetry.httpPoolActiveCount,
                 httpPoolHitRatePercent = telemetry.httpPoolHitRatePercent,
                 httpPoolEvictions = telemetry.httpPoolEvictions,
+                isScreenInteractive = screenInteractive,
                 nowMs = now,
                 lastMutationMs = lastAutoTuneMutationMs,
                 lastDohSwitchMs = lastAutoTuneDohSwitchMs,
@@ -1975,6 +2556,14 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
                 LocalNetworkScanner.runScanCycle(ctx)
             }
         }
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        val ctx = getApplication<Application>().applicationContext
+        return runCatching {
+            val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isInteractive ?: true
+        }.getOrDefault(true)
     }
 
     private fun checkBatteryOptimizationExempt(): Boolean {
@@ -3040,17 +3629,23 @@ class GatewayViewModel(application: Application) : AndroidViewModel(application)
     fun benchmarkDohProviders(autoSelectFastest: Boolean = true) {
         viewModelScope.launch {
             _benchmarkLoading.value = true
-            val cfg = repo.configFlow.first()
-            val builtInList = diagnosticDohResolver.benchmarkProviders()
-            val customList = diagnosticDohResolver.benchmarkCustomProviders(cfg.customDohProviders)
-            _benchmarkResults.value = builtInList.associateBy { it.provider }
-            _customBenchmarkResults.value = customList.associateBy { it.providerId }
-            val winner = builtInList.firstOrNull { it.success && it.latencyMs != null }?.provider
-            _fastestProvider.value = winner
-            if (autoSelectFastest && winner != null) {
-                setDohProvider(winner)
+            try {
+                val cfg = repo.configFlow.first()
+                val (builtInList, customList) = coroutineScope {
+                    val builtInDeferred = async { diagnosticDohResolver.benchmarkProviders() }
+                    val customDeferred = async { diagnosticDohResolver.benchmarkCustomProviders(cfg.customDohProviders) }
+                    builtInDeferred.await() to customDeferred.await()
+                }
+                _benchmarkResults.value = builtInList.associateBy { it.provider }
+                _customBenchmarkResults.value = customList.associateBy { it.providerId }
+                val winner = builtInList.firstOrNull { it.success && it.latencyMs != null }?.provider
+                _fastestProvider.value = winner
+                if (autoSelectFastest && winner != null) {
+                    setDohProvider(winner)
+                }
+            } finally {
+                _benchmarkLoading.value = false
             }
-            _benchmarkLoading.value = false
         }
     }
 

@@ -114,7 +114,16 @@ object GatewayTelemetryStore {
     private var auditRepository: AuditLogRepository? = null
 
     @Volatile
+    private var auditRepositoryProvider: (() -> AuditLogRepository)? = null
+
+    @Volatile
     private var httpPoolStatsProvider: (() -> UpstreamPoolStats?)? = null
+
+    @Volatile
+    private var trafficActivityListener: (() -> Unit)? = null
+
+    @Volatile
+    private var lastIntervalDrainMs: Long = 0L
 
     private val pendingAuditUpBytes = AtomicLong(0L)
     private val pendingAuditDownBytes = AtomicLong(0L)
@@ -125,13 +134,25 @@ object GatewayTelemetryStore {
         auditRepository = repository
     }
 
+    fun attachAuditRepositoryProvider(provider: (() -> AuditLogRepository)?) {
+        auditRepositoryProvider = provider
+    }
+
+    private fun resolveAuditRepositoryIfEnabled(): AuditLogRepository? {
+        if (!auditLoggingEnabled) return null
+        return auditRepository ?: auditRepositoryProvider?.invoke()?.also { auditRepository = it }
+    }
+
     fun attachHttpPoolStatsProvider(provider: (() -> UpstreamPoolStats?)?) {
         httpPoolStatsProvider = provider
     }
 
+    fun attachTrafficActivityListener(listener: (() -> Unit)?) {
+        trafficActivityListener = listener
+    }
+
     fun recordPolicyAuditEvent(target: String, detail: String) {
-        if (!auditLoggingEnabled) return
-        auditRepository?.recordEventAsync(
+        resolveAuditRepositoryIfEnabled()?.recordEventAsync(
             category = AuditCategory.POLICY,
             protocol = ProtocolType.HTTPS,
             status = TrafficStatus.RESOLVED,
@@ -151,7 +172,7 @@ object GatewayTelemetryStore {
             pendingAuditPeakClients.set(0)
             return
         }
-        val repo = auditRepository ?: return
+        val repo = resolveAuditRepositoryIfEnabled() ?: return
         val up = pendingAuditUpBytes.getAndSet(0L)
         val down = pendingAuditDownBytes.getAndSet(0L)
         val peak = pendingAuditPeakClients.getAndSet(0)
@@ -234,6 +255,9 @@ object GatewayTelemetryStore {
         preserveUptime: Boolean = false
     ) {
         val isStopping = status == GatewayStatus.STOPPED || status == GatewayStatus.ERROR
+        if (isStopping || (status == GatewayStatus.STARTING && !preserveUptime)) {
+            lastIntervalDrainMs = 0L
+        }
         if (isStopping) {
             activeFailoverDohName = null
             activeConnCount.set(0)
@@ -305,6 +329,7 @@ object GatewayTelemetryStore {
     ) {
         activeConnCount.incrementAndGet()
         clientsDirty.set(1)
+        trafficActivityListener?.invoke()
         if (connectLatencyMs != null && connectLatencyMs > 0) {
             tunnelLatencySum.addAndGet(connectLatencyMs)
             tunnelLatencyCount.incrementAndGet()
@@ -334,7 +359,8 @@ object GatewayTelemetryStore {
         probeLatencyMs: Long? = null,
         openServiceHints: Set<String> = emptySet(),
         discoverySource: DiscoverySource = DiscoverySource.LAN_SCAN,
-        refreshLastSeen: Boolean = true
+        refreshLastSeen: Boolean = true,
+        publishUpdate: Boolean = true
     ) {
         val cleanIp = ipAddress.trim()
         if (shouldIsolateLoopback(cleanIp)) return
@@ -378,7 +404,9 @@ object GatewayTelemetryStore {
             stats.lastSeenMillis = System.currentTimeMillis()
         }
         clientsDirty.set(1)
-        refreshClientMetadata()
+        if (publishUpdate) {
+            refreshClientMetadata()
+        }
     }
 
     /**
@@ -449,6 +477,7 @@ object GatewayTelemetryStore {
             // Refresh lastSeenMillis on first chunk and every 8 chunks to cut clock reads in hot loops
             if ((chunkCounter++ and 7) == 0) {
                 stats.lastSeenMillis = System.currentTimeMillis()
+                trafficActivityListener?.invoke()
             }
         }
     }
@@ -482,6 +511,9 @@ object GatewayTelemetryStore {
             totalDownBytes.addAndGet(downBytes)
             intervalDownBytes.addAndGet(downBytes)
         }
+        if (upBytes > 0L || downBytes > 0L) {
+            trafficActivityListener?.invoke()
+        }
         if (shouldIsolateLoopback(clientIp)) return
         val stats = getOrCreateClient(clientIp)
         if (upBytes > 0L) {
@@ -505,6 +537,7 @@ object GatewayTelemetryStore {
         fromCache: Boolean,
         cacheSize: Int
     ) {
+        trafficActivityListener?.invoke()
         dnsTotal.incrementAndGet()
         if (fromCache) {
             dnsHits.incrementAndGet()
@@ -533,7 +566,13 @@ object GatewayTelemetryStore {
 
     fun updateDnsCacheSize(size: Int) {
         dnsCacheSize.set(size)
-        _telemetry.update { it.copy(dnsCacheEntries = size) }
+        if (size == 0) {
+            _telemetry.update { current ->
+                if (current.dnsCacheEntries == 0) current else current.copy(dnsCacheEntries = 0)
+            }
+        } else {
+            clientsDirty.set(1)
+        }
     }
 
     fun addLog(
@@ -574,7 +613,7 @@ object GatewayTelemetryStore {
                 protocol == ProtocolType.DOH -> AuditCategory.DNS
                 else -> AuditCategory.CONNECTION
             }
-            auditRepository?.recordEventAsync(
+            resolveAuditRepositoryIfEnabled()?.recordEventAsync(
                 timestampMillis = entry.timestampMillis,
                 category = auditCategory,
                 protocol = protocol,
@@ -589,17 +628,27 @@ object GatewayTelemetryStore {
         }
     }
 
-    fun publishSecondTick(allowIdleSkip: Boolean = false): Boolean {
-        val upBps = intervalUpBytes.getAndSet(0L)
-        val downBps = intervalDownBytes.getAndSet(0L)
+    fun publishSecondTick(
+        allowIdleSkip: Boolean = false,
+        elapsedMsOverride: Long? = null
+    ): Boolean {
         val now = System.currentTimeMillis()
+        val rawElapsedMs = elapsedMsOverride
+            ?: if (lastIntervalDrainMs > 0L) (now - lastIntervalDrainMs).coerceAtLeast(1L) else 1_000L
+        lastIntervalDrainMs = now
+        val rateWindowMs = if (rawElapsedMs >= 1_500L) rawElapsedMs else 1_000L
+
+        val rawUp = intervalUpBytes.getAndSet(0L)
+        val rawDown = intervalDownBytes.getAndSet(0L)
+        val upBps = (rawUp * 1000L) / rateWindowMs
+        val downBps = (rawDown * 1000L) / rateWindowMs
         val activeConns = activeConnCount.get()
         val currentLogVer = logVersion.get()
         val currentDnsTotal = dnsTotal.get()
         val currentSnap = _telemetry.value
 
-        val isCompletelyIdle = upBps == 0L &&
-            downBps == 0L &&
+        val isCompletelyIdle = rawUp == 0L &&
+            rawDown == 0L &&
             activeConns == 0 &&
             currentSnap.currentUpBps == 0L &&
             currentSnap.currentDownBps == 0L &&
@@ -609,7 +658,7 @@ object GatewayTelemetryStore {
             clientsDirty.get() == 0
 
         if (isCompletelyIdle) {
-            // Skip redundant full client/history snapshot rebuilds on idle seconds (emit every 5s for uptime)
+            // Skip redundant full client/history snapshot rebuilds on idle cycles (emit periodically for uptime)
             if (allowIdleSkip && ++consecutiveIdleTicks < 5) {
                 val tick = auditTickCounter.incrementAndGet()
                 if (tick % 30 == 0) {
@@ -637,8 +686,10 @@ object GatewayTelemetryStore {
         val clientsSnapshot = clientMap.values
             .filterNot { shouldIsolateLoopback(it.ipAddress) }
             .map { stats ->
-                val clientUp = stats.intervalUpBytes.getAndSet(0L)
-                val clientDown = stats.intervalDownBytes.getAndSet(0L)
+                val rawClientUp = stats.intervalUpBytes.getAndSet(0L)
+                val rawClientDown = stats.intervalDownBytes.getAndSet(0L)
+                val clientUp = (rawClientUp * 1000L) / rateWindowMs
+                val clientDown = (rawClientDown * 1000L) / rateWindowMs
                 stats.currentUpBps = clientUp
                 stats.currentDownBps = clientDown
                 stats.history.addLast(ThroughputSample(now, clientUp, clientDown))
@@ -720,9 +771,9 @@ object GatewayTelemetryStore {
 
         val tick = auditTickCounter.incrementAndGet()
         if (auditLoggingEnabled) {
-            // Batch data volume deltas to Room every 5 seconds when Audit Vault logging is ON
-            if (upBps > 0L) pendingAuditUpBytes.addAndGet(upBps)
-            if (downBps > 0L) pendingAuditDownBytes.addAndGet(downBps)
+            // Batch data volume deltas to Room every 5 updates when Audit Vault logging is ON
+            if (rawUp > 0L) pendingAuditUpBytes.addAndGet(rawUp)
+            if (rawDown > 0L) pendingAuditDownBytes.addAndGet(rawDown)
             val activeClientCount = clientsSnapshot.count { it.activeConnections > 0 }
             pendingAuditPeakClients.updateAndGet { maxOf(it, activeClientCount) }
             if (tick % 5 == 0) {

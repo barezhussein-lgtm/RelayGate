@@ -24,6 +24,7 @@ import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.data.GatewayPreferencesRepository
+import com.example.model.AppRole
 import com.example.model.ClientPortSelection
 import com.example.model.ClientSplitTunnelMode
 import com.example.model.ClientTunnelReloadMode
@@ -32,9 +33,13 @@ import com.example.model.ClientTunnelStatus
 import com.example.model.ClientVpnDataSettings
 import com.example.model.ClientVpnLaunchOrigin
 import com.example.model.DiscoveredRelayHost
+import com.example.model.GatewayStatus
 import com.example.model.HostDiscoverySource
 import com.example.model.ThroughputSample
 import com.example.network.BufferSizeClass
+import com.example.network.GatewayTelemetryStore
+import com.example.network.HostBeaconBroadcaster
+import com.example.network.PowerModeCoordinator
 import com.example.network.ProxyConcurrencyPools
 import com.example.network.ProxySecurityGuard
 import com.example.network.RelayBufferPool
@@ -61,14 +66,19 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.ConnectException
+import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -94,6 +104,7 @@ class ClientProxyVpnService : VpnService() {
         const val ACTION_DISCONNECT = "com.example.relaygate.CLIENT_VPN_DISCONNECT"
         const val ACTION_FLUSH_DNS_CACHE = "com.example.relaygate.CLIENT_VPN_FLUSH_DNS"
         const val ACTION_RESET_STATS = "com.example.relaygate.CLIENT_VPN_RESET_STATS"
+        const val ACTION_STOP_BACKGROUND_WATCH = "com.example.relaygate.CLIENT_VPN_STOP_BG_WATCH"
 
         const val EXTRA_HOST_IP = "extra_host_ip"
         const val EXTRA_HTTP_PORT = "extra_http_port"
@@ -124,23 +135,92 @@ class ClientProxyVpnService : VpnService() {
         private const val MAX_THROUGHPUT_HISTORY = 36
         internal const val HEARTBEAT_INTERVAL_SEC = 6
         internal const val IDLE_HEARTBEAT_INTERVAL_SEC = 15
+        internal const val IDLE_SCREEN_OFF_HEARTBEAT_INTERVAL_SEC = 45L
         internal const val ACTIVE_TRAFFIC_RTT_REFRESH_SEC = 24
+        internal const val IDLE_LOCK_RELEASE_MS = 25_000L
+        internal const val TICKER_ACTIVE_MS = 1_000L
+        internal const val TICKER_IDLE_INTERACTIVE_MS = 4_000L
+        internal const val TICKER_IDLE_SCREEN_OFF_MS = 12_000L
+        internal const val HOST_REFUSED_CONFIRM_DELAY_MS = 1_200L
+        internal const val HOST_UNREACHABLE_CONFIRM_DELAY_MS = 2_500L
+        internal const val CONSECUTIVE_REFUSED_BEFORE_DISCONNECT = 2
+        internal const val CONSECUTIVE_UNREACHABLE_BEFORE_DISCONNECT = 3
+        internal const val BG_DISCOVERY_FAST_MS = 4_000L
+        internal const val BG_DISCOVERY_STEADY_MS = 8_000L
+        internal const val BG_DISCOVERY_SCREEN_OFF_MS = 20_000L
+        internal const val BG_DISCOVERY_NO_LAN_MS = 30_000L
         private const val CONSECUTIVE_FAILS_BEFORE_RECONNECT = 3
         private const val MAX_RECONNECT_ATTEMPTS = 24
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L
+
+        enum class HostProbeOutcome {
+            REACHABLE,
+            CONNECTION_REFUSED,
+            UNREACHABLE
+        }
+
+        internal fun classifyTcpConnectFailure(err: Throwable): HostProbeOutcome {
+            if (err is ConnectException) {
+                val msg = err.message.orEmpty()
+                if (msg.contains("refused", ignoreCase = true) ||
+                    msg.contains("ECONNREFUSED", ignoreCase = true)
+                ) {
+                    return HostProbeOutcome.CONNECTION_REFUSED
+                }
+            }
+            return HostProbeOutcome.UNREACHABLE
+        }
+
+        internal fun shouldDisconnectOnHostLoss(
+            outcome: HostProbeOutcome,
+            consecutiveRefused: Int,
+            consecutiveUnreachable: Int
+        ): Boolean = when (outcome) {
+            HostProbeOutcome.REACHABLE -> false
+            HostProbeOutcome.CONNECTION_REFUSED -> consecutiveRefused >= CONSECUTIVE_REFUSED_BEFORE_DISCONNECT
+            HostProbeOutcome.UNREACHABLE -> consecutiveUnreachable >= CONSECUTIVE_UNREACHABLE_BEFORE_DISCONNECT
+        }
+
+        internal fun computeBackgroundDiscoveryIntervalMs(
+            attempt: Int,
+            hasWifiOrLan: Boolean,
+            isScreenInteractive: Boolean
+        ): Long = when {
+            !hasWifiOrLan -> BG_DISCOVERY_NO_LAN_MS
+            !isScreenInteractive -> BG_DISCOVERY_SCREEN_OFF_MS
+            attempt <= 10 -> BG_DISCOVERY_FAST_MS
+            else -> BG_DISCOVERY_STEADY_MS
+        }
+
+        internal fun shouldHoldRadioLocks(
+            activeStreams: Int,
+            millisSinceLastTraffic: Long
+        ): Boolean = activeStreams > 0 || millisSinceLastTraffic < IDLE_LOCK_RELEASE_MS
+
+        internal fun computeTickerDelayMs(
+            isIdleSample: Boolean,
+            millisSinceLastTraffic: Long,
+            isScreenInteractive: Boolean
+        ): Long = when {
+            !isIdleSample || millisSinceLastTraffic < 10_000L -> TICKER_ACTIVE_MS
+            isScreenInteractive -> TICKER_IDLE_INTERACTIVE_MS
+            else -> TICKER_IDLE_SCREEN_OFF_MS
+        }
 
         /**
          * Determines whether the Client VPN watchdog should open a synthetic TCP probe to the Host.
          * - Always probes on `tickCount == 1` to populate initial Host RTT.
          * - Probes every 6s when previous probes failed so auto-reconnect stays fast.
          * - Skips redundant probes while live tunnel traffic is actively flowing (refreshing RTT
-         *   every 24s), and relaxes idle probing to every 15s to save battery & radio wakeups.
+         *   every 24s), relaxes idle probing to 15s when screen is on, and 45s when screen is off
+         *   to cut radio/baseband battery drain dramatically.
          */
         internal fun shouldProbeHostHeartbeat(
             tickCount: Int,
             secondsSinceLastTraffic: Long,
             secondsSinceLastProbe: Long,
-            consecutiveHostFails: Int
+            consecutiveHostFails: Int,
+            isScreenInteractive: Boolean = true
         ): Boolean {
             if (tickCount == 1) return true
             if (tickCount <= 0) return false
@@ -148,10 +228,10 @@ class ClientProxyVpnService : VpnService() {
                 return secondsSinceLastProbe >= HEARTBEAT_INTERVAL_SEC
             }
             val trafficRecentlyActive = secondsSinceLastTraffic < HEARTBEAT_INTERVAL_SEC
-            return if (trafficRecentlyActive) {
-                secondsSinceLastProbe >= ACTIVE_TRAFFIC_RTT_REFRESH_SEC
-            } else {
-                secondsSinceLastProbe >= IDLE_HEARTBEAT_INTERVAL_SEC
+            return when {
+                trafficRecentlyActive -> secondsSinceLastProbe >= ACTIVE_TRAFFIC_RTT_REFRESH_SEC
+                isScreenInteractive -> secondsSinceLastProbe >= IDLE_HEARTBEAT_INTERVAL_SEC
+                else -> secondsSinceLastProbe >= IDLE_SCREEN_OFF_HEARTBEAT_INTERVAL_SEC
             }
         }
 
@@ -174,6 +254,15 @@ class ClientProxyVpnService : VpnService() {
         @Volatile
         private var activeServiceInstance: ClientProxyVpnService? = null
 
+        @Volatile
+        private var lastDisconnectWasManual: Boolean = false
+
+        fun wasDisconnectedManually(): Boolean = lastDisconnectWasManual
+
+        fun clearManualDisconnectFlag() {
+            lastDisconnectWasManual = false
+        }
+
         fun protectControlSocket(socket: Socket): Boolean =
             activeServiceInstance?.protect(socket) ?: true
 
@@ -194,8 +283,9 @@ class ClientProxyVpnService : VpnService() {
 
         fun notifyHostsRefreshed(hosts: List<DiscoveredRelayHost>) {
             val svc = activeServiceInstance ?: return
-            if (_state.value.isWaitingForHost && hosts.isNotEmpty()) {
+            if ((_state.value.isWaitingForHost || _state.value.autoConnectWatchActive) && hosts.isNotEmpty()) {
                 svc.alwaysOnWakeChannel.trySend(Unit)
+                svc.backgroundWatchWakeChannel.trySend(Unit)
             }
         }
 
@@ -208,16 +298,22 @@ class ClientProxyVpnService : VpnService() {
             statusDetail: String? = null
         ) {
             val prev = _state.value
+            val keepLiveStatus = prev.status == ClientTunnelStatus.CONNECTED ||
+                prev.status == ClientTunnelStatus.CONNECTING ||
+                prev.status == ClientTunnelStatus.RECONNECTING
+
             val nextSelected = prev.selectedHost?.let { sel ->
-                hosts.firstOrNull { it.key == sel.key } ?: sel
+                hosts.firstOrNull { it.key == sel.key }
+                    ?: when {
+                        keepLiveStatus -> sel
+                        hosts.isEmpty() -> sel
+                        sel.source == HostDiscoverySource.MANUAL -> sel
+                        else -> hosts.firstOrNull()
+                    }
             } ?: hosts.firstOrNull()
             val nextActive = prev.activeHost?.let { active ->
                 hosts.firstOrNull { it.key == active.key } ?: active
             }
-
-            val keepLiveStatus = prev.status == ClientTunnelStatus.CONNECTED ||
-                prev.status == ClientTunnelStatus.CONNECTING ||
-                prev.status == ClientTunnelStatus.RECONNECTING
 
             val nextStatus = if (keepLiveStatus) {
                 prev.status
@@ -228,7 +324,8 @@ class ClientProxyVpnService : VpnService() {
             }
 
             val nextDetail = statusDetail ?: when {
-                prev.isConnected || prev.isReconnecting -> prev.statusDetail
+                prev.isConnected || prev.isReconnecting || prev.isWaitingForHost || prev.autoConnectWatchActive ->
+                    prev.statusDetail
                 isScanning -> "Scanning Wi-Fi Direct & hotspot gateway for RelayGate Host…"
                 hosts.isNotEmpty() -> "Found ${hosts.size} RelayGate Host${if (hosts.size == 1) "" else "s"} ready to connect."
                 else -> "Join the Host phone's Wi-Fi Direct or Hotspot, then tap the refresh button to scan."
@@ -341,6 +438,7 @@ class ClientProxyVpnService : VpnService() {
         }
 
         fun stopTunnel(context: Context) {
+            lastDisconnectWasManual = true
             val intent = Intent(context, ClientProxyVpnService::class.java).apply {
                 action = ACTION_DISCONNECT
                 putExtra(EXTRA_APP_INITIATED, true)
@@ -350,6 +448,18 @@ class ClientProxyVpnService : VpnService() {
             }.onFailure {
                 runCatching { context.stopService(Intent(context, ClientProxyVpnService::class.java)) }
             }
+        }
+
+        fun stopBackgroundWatch(context: Context, markManual: Boolean = false) {
+            if (markManual) {
+                lastDisconnectWasManual = true
+            }
+            if (!_state.value.autoConnectWatchActive) return
+            val intent = Intent(context, ClientProxyVpnService::class.java).apply {
+                action = ACTION_STOP_BACKGROUND_WATCH
+                putExtra(EXTRA_APP_INITIATED, true)
+            }
+            runCatching { context.startService(intent) }
         }
 
         fun flushDnsCache(context: Context) {
@@ -403,7 +513,16 @@ class ClientProxyVpnService : VpnService() {
     private var tickerJob: Job? = null
     private var reconnectJob: Job? = null
     private var alwaysOnAcquireJob: Job? = null
+    private var backgroundWatchJob: Job? = null
+    private var hostGoodbyeJob: Job? = null
+    private var goodbyeListenerSocket: DatagramSocket? = null
+    private var bgBeaconListenerSocket: DatagramSocket? = null
     private val alwaysOnWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val backgroundWatchWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val tickerWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val urgentHostCheckRequested = AtomicBoolean(false)
+    private val urgentHostGoodbyeReceived = AtomicBoolean(false)
+    private val lastTransportErrorWakeMs = AtomicLong(0L)
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var isForegroundActive = false
 
@@ -413,7 +532,18 @@ class ClientProxyVpnService : VpnService() {
     private val notificationManager: NotificationManager? by lazy {
         getSystemService(NotificationManager::class.java)
     }
+    private val powerManager: PowerManager? by lazy {
+        getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
+    private val wifiManager: WifiManager? by lazy {
+        applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    }
 
+    private val radioLockSync = Any()
+    @Volatile private var radioLocksHeld: Boolean = false
+    @Volatile private var lastTrafficActivityMs: Long = 0L
+    private val trafficSeenSinceTick = AtomicBoolean(false)
+    private val pendingRadioLockAcquire = AtomicBoolean(false)
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastWakeLockRefreshMs: Long = 0L
@@ -442,6 +572,16 @@ class ClientProxyVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         activeServiceInstance = this
+        PowerModeCoordinator.init(applicationContext)
+        serviceScope.launch {
+            PowerModeCoordinator.wakeEvents.collect { reason ->
+                if (reason == "screen_on" || reason == "user_present" || reason.startsWith("network")) {
+                    tickerWakeChannel.trySend(Unit)
+                    alwaysOnWakeChannel.trySend(Unit)
+                    backgroundWatchWakeChannel.trySend(Unit)
+                }
+            }
+        }
         createNotificationChannel()
     }
 
@@ -468,6 +608,27 @@ class ClientProxyVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_BACKGROUND_WATCH &&
+            intent.getBooleanExtra(EXTRA_APP_INITIATED, false)
+        ) {
+            if (tunInterface == null) {
+                cancelBackgroundWatchLocked()
+                unregisterWifiWakeupCallback()
+                _state.value = _state.value.copy(
+                    autoConnectWatchActive = false,
+                    isWaitingForHost = false,
+                    statusDetail = "Background host scan stopped. Tap Connect or Refresh whenever ready."
+                )
+                if (isForegroundActive) {
+                    runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                    isForegroundActive = false
+                    lastNotifiedText = null
+                }
+                stopSelf()
+            }
+            return START_NOT_STICKY
+        }
+
         val origin = classifyLaunchOrigin(
             action = intent?.action,
             appInitiated = intent?.getBooleanExtra(EXTRA_APP_INITIATED, false) ?: false
@@ -484,11 +645,13 @@ class ClientProxyVpnService : VpnService() {
                     )
                     return START_STICKY
                 }
+                lastDisconnectWasManual = true
                 systemAlwaysOnSticky = false
                 alwaysOnAcquireJob?.cancel()
                 alwaysOnAcquireJob = null
                 reconnectJob?.cancel()
                 reconnectJob = null
+                cancelBackgroundWatchLocked()
                 tearDownTunnel()
                 stopSelf()
                 return START_NOT_STICKY
@@ -527,10 +690,12 @@ class ClientProxyVpnService : VpnService() {
                     }
                 }
                 if (!isHotReload) {
+                    lastDisconnectWasManual = false
                     alwaysOnAcquireJob?.cancel()
                     alwaysOnAcquireJob = null
                     reconnectJob?.cancel()
                     reconnectJob = null
+                    cancelBackgroundWatchLocked()
                     // Satisfy Android O+ startForegroundService() contract immediately before any early-return checks
                     if (!isForegroundActive && !startForegroundNotification("Starting Client Mode VPN…")) {
                         setError("Android blocked foreground VPN start. Keep RelayGate open and tap Connect.")
@@ -877,10 +1042,18 @@ class ClientProxyVpnService : VpnService() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 alwaysOnWakeChannel.trySend(Unit)
+                backgroundWatchWakeChannel.trySend(Unit)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: android.net.LinkProperties) {
                 alwaysOnWakeChannel.trySend(Unit)
+                backgroundWatchWakeChannel.trySend(Unit)
+            }
+
+            override fun onLost(network: Network) {
+                alwaysOnWakeChannel.trySend(Unit)
+                backgroundWatchWakeChannel.trySend(Unit)
+                tickerWakeChannel.trySend(Unit)
             }
         }
         runCatching {
@@ -902,6 +1075,8 @@ class ClientProxyVpnService : VpnService() {
         rawSettings: ClientVpnDataSettings,
         isReconnect: Boolean
     ): Unit = synchronized(tunnelLock) {
+        cancelBackgroundWatchLocked()
+        lastDisconnectWasManual = false
         val (alwaysOn, lockdown) = readSystemAlwaysOnFlags()
         val settings = rawSettings.resolveEffectiveForSystem(alwaysOn, lockdown)
         val currentGen = tunnelGeneration.incrementAndGet()
@@ -922,6 +1097,7 @@ class ClientProxyVpnService : VpnService() {
             isLockdownEnabled = lockdown,
             lockdownRulesEnforced = lockdown,
             isWaitingForHost = false,
+            autoConnectWatchActive = false,
             dataLimitReached = false,
             errorMessage = null,
             statusDetail = if (isReconnect) {
@@ -942,11 +1118,13 @@ class ClientProxyVpnService : VpnService() {
         // Only bind the local loopback HTTP proxy forwarder when HTTP port is selected (API 29+)
         val loopbackServer = if (ports.useHttp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
-                ServerSocket().apply {
-                    reuseAddress = false
-                    receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
-                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 256)
-                }
+                java.nio.channels.ServerSocketChannel.open().apply {
+                    socket().apply {
+                        reuseAddress = false
+                        receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
+                        bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 256)
+                    }
+                }.socket()
             }.getOrNull()
         } else {
             null
@@ -1050,6 +1228,7 @@ class ClientProxyVpnService : VpnService() {
         }
 
         tunInterface = tunFd
+        lastTrafficActivityMs = System.currentTimeMillis()
         acquireRadioLocks()
         if (!isReconnect) {
             resetCountersLocked()
@@ -1070,16 +1249,24 @@ class ClientProxyVpnService : VpnService() {
                 onBytesTransferred = { up, down ->
                     if (up > 0L) bytesUp.addAndGet(up)
                     if (down > 0L) bytesDown.addAndGet(down)
+                    if (up > 0L || down > 0L) markTrafficActivity()
                 },
-                onDnsForwarded = { dnsForwarded.incrementAndGet() },
-                onTcpStreamOpened = { tcpStreams.incrementAndGet() },
+                onDnsForwarded = {
+                    dnsForwarded.incrementAndGet()
+                    markTrafficActivity()
+                },
+                onTcpStreamOpened = {
+                    tcpStreams.incrementAndGet()
+                    markTrafficActivity()
+                },
                 socksEnabled = ports.useSocks,
                 dnsEnabled = ports.useDns,
                 mtu = safeMtu,
                 quicFastFailover = settings.quicFastFailover,
                 onDnsCacheHit = { dnsCacheHits.incrementAndGet() },
                 onIpv6Blocked = { ipv6Blocked.incrementAndGet() },
-                onQuicRejected = { quicRejected.incrementAndGet() }
+                onQuicRejected = { quicRejected.incrementAndGet() },
+                onHostConnectError = { notifyHostTransportError() }
             )
             packetRelay = relay
 
@@ -1138,13 +1325,21 @@ class ClientProxyVpnService : VpnService() {
             isLockdownEnabled = lockdown,
             lockdownRulesEnforced = lockdown,
             isWaitingForHost = false,
+            autoConnectWatchActive = false,
             uptimeSeconds = ((System.currentTimeMillis() - connectedAtMillis) / 1000L).coerceAtLeast(0L),
             statusDetail = modeLabel,
             errorMessage = null
         )
+        PowerModeCoordinator.reportWorkload(
+            clientConnected = true,
+            activeStreams = currentActiveStreamCount(),
+            wakeReason = "client_connected"
+        )
         requestTileRefresh()
         updateNotification("${ports.countBadge} -> $endpointSummary")
 
+        registerWifiWakeupCallback()
+        startHostGoodbyeListener(currentGen, host.hostIp)
         startTelemetryAndWatchdogTicker(currentGen, host, ports, endpointSummary)
     }
 
@@ -1155,11 +1350,18 @@ class ClientProxyVpnService : VpnService() {
         endpointSummary: String
     ) {
         tickerJob?.cancel()
+        urgentHostCheckRequested.set(false)
+        urgentHostGoodbyeReceived.set(false)
         tickerJob = serviceScope.launch(Dispatchers.Default) {
-            var tickCount = 0
+            var tickCount = 1
             var consecutiveHostFails = 0
-            var lastTrafficTick = -HEARTBEAT_INTERVAL_SEC
-            var lastProbeTick = 0
+            var consecutiveRefused = 0
+            var consecutiveUnreachable = 0
+            var lastProbeOutcome = HostProbeOutcome.REACHABLE
+            val startNowMs = System.currentTimeMillis()
+            var prevSampleTimeMs = startNowMs - 1_000L
+            var lastProbeMs = startNowMs
+            var lastNotifUpdateMs = 0L
             var cachedHistorySnapshot = emptyList<ThroughputSample>()
             var lastIdleEmitted = false
             var lastNotifiedZeroSpeed = false
@@ -1167,21 +1369,30 @@ class ClientProxyVpnService : VpnService() {
             while (isActive && tunnelGeneration.get() == expectedGeneration && tunInterface != null) {
                 val activeSettings = liveSettings
                 val nowMs = System.currentTimeMillis()
+                val elapsedMs = (nowMs - prevSampleTimeMs).coerceAtLeast(1L)
+                prevSampleTimeMs = nowMs
+
                 val curUp = bytesUp.get()
                 val curDown = bytesDown.get()
-                val upBps = (curUp - prevSampleBytesUp).coerceAtLeast(0L)
-                val downBps = (curDown - prevSampleBytesDown).coerceAtLeast(0L)
+                val deltaUp = (curUp - prevSampleBytesUp).coerceAtLeast(0L)
+                val deltaDown = (curDown - prevSampleBytesDown).coerceAtLeast(0L)
                 prevSampleBytesUp = curUp
                 prevSampleBytesDown = curDown
-                if (upBps > 0L || downBps > 0L) {
-                    lastTrafficTick = tickCount
+
+                val upBps = (deltaUp * 1000L) / elapsedMs
+                val downBps = (deltaDown * 1000L) / elapsedMs
+                if (trafficSeenSinceTick.getAndSet(false) || deltaUp > 0L || deltaDown > 0L) {
+                    lastTrafficActivityMs = nowMs
                 }
 
                 if (upBps > peakUpBps) peakUpBps = upBps
                 if (downBps > peakDownBps) peakDownBps = downBps
 
                 val activeStreams = currentActiveStreamCount()
-                val isIdleSample = upBps == 0L && downBps == 0L && activeStreams == 0
+                PowerModeCoordinator.reportWorkload(clientConnected = true, activeStreams = activeStreams)
+                val isIdleSample = deltaUp == 0L && deltaDown == 0L && activeStreams == 0
+                val interactive = isScreenInteractive()
+                val msSinceTraffic = (nowMs - lastTrafficActivityMs).coerceAtLeast(0L)
 
                 val uptimeSec = ((nowMs - connectedAtMillis) / 1000L).coerceAtLeast(0L)
                 val totalSessionBytes = curUp + curDown
@@ -1205,6 +1416,7 @@ class ClientProxyVpnService : VpnService() {
                             currentDownBps = 0L,
                             activeTcpSessions = 0,
                             dataLimitReached = true,
+                            autoConnectWatchActive = false,
                             statusDetail = "Session data cap (${formatLimitMb(activeSettings.sessionDataLimitMb)}) reached — tunnel auto-disconnected to protect Host data.",
                             errorMessage = null
                         )
@@ -1214,8 +1426,8 @@ class ClientProxyVpnService : VpnService() {
                     return@launch
                 }
 
-                // Append sparkline sample; skip cloning full deque every second while completely idle
-                val shouldPublishUi = !isIdleSample || !lastIdleEmitted || (tickCount % 5 == 0)
+                // Append sparkline sample; skip cloning full deque while completely idle
+                val shouldPublishUi = !isIdleSample || !lastIdleEmitted || (interactive && tickCount % 3 == 0)
                 val historyToEmit = synchronized(throughputWindow) {
                     throughputWindow.addLast(
                         ThroughputSample(
@@ -1255,15 +1467,22 @@ class ClientProxyVpnService : VpnService() {
                     )
                 }
 
-                // 2. Refresh rolling WakeLock every 5 minutes
-                if (nowMs - lastWakeLockRefreshMs >= WAKE_LOCK_TIMEOUT_MS / 2L) {
-                    refreshWakeLock()
+                // 2. Demand-driven Radio Lock lifecycle: hold WakeLock + Low-Latency WifiLock only while
+                //    active streams exist or within 25s of traffic; release when idle so SoC/Wi-Fi PSM sleeps
+                //    while ForegroundService + TUN FD stay alive and never get shut down.
+                if (shouldHoldRadioLocks(activeStreams, msSinceTraffic)) {
+                    if (!radioLocksHeld || (nowMs - lastWakeLockRefreshMs) >= WAKE_LOCK_TIMEOUT_MS / 2L) {
+                        acquireRadioLocks()
+                    }
+                } else if (radioLocksHeld && !trafficSeenSinceTick.get()) {
+                    releaseRadioLocks()
                 }
 
-                // 3. Live notification speed readout every 3 seconds; skip formatting when idle and unchanged
-                if (tickCount % 3 == 0) {
+                // 3. Live notification speed readout every >=3s; skip formatting when idle & unchanged
+                if (nowMs - lastNotifUpdateMs >= 3_000L) {
                     val zeroSpeed = upBps == 0L && downBps == 0L
                     if (!(zeroSpeed && lastNotifiedZeroSpeed && lastNotifiedTotalBytes == totalSessionBytes)) {
+                        lastNotifUpdateMs = nowMs
                         lastNotifiedZeroSpeed = zeroSpeed
                         lastNotifiedTotalBytes = totalSessionBytes
                         val speedLine = "↓ ${formatRateCompact(downBps)} • ↑ ${formatRateCompact(upBps)} • ${formatBytesCompact(totalSessionBytes)}"
@@ -1271,32 +1490,374 @@ class ClientProxyVpnService : VpnService() {
                     }
                 }
 
-                // 4. Traffic-aware Host RTT Heartbeat & Auto-Reconnect Watchdog
-                val shouldProbe = shouldProbeHostHeartbeat(
-                    tickCount = tickCount,
-                    secondsSinceLastTraffic = (tickCount - lastTrafficTick).toLong(),
-                    secondsSinceLastProbe = (tickCount - lastProbeTick).toLong(),
-                    consecutiveHostFails = consecutiveHostFails
-                )
+                // 4. Immediate Wi-Fi/LAN loss check so Client doesn't blackhole traffic if Hotspot/Wi-Fi drops
+                if (!hasLocalLanOrWifiNetwork()) {
+                    handleHostGatewayLost(
+                        expectedGeneration = expectedGeneration,
+                        host = host,
+                        ports = ports,
+                        settings = activeSettings,
+                        outcome = HostProbeOutcome.UNREACHABLE,
+                        networkLost = true
+                    )
+                    return@launch
+                }
+
+                // 5. Traffic-aware, goodbye-aware & screen-aware Host RTT Heartbeat Watchdog
+                val goodbyeTriggered = urgentHostGoodbyeReceived.getAndSet(false)
+                val transportErrorTriggered = urgentHostCheckRequested.getAndSet(false)
+                val msSinceLastProbe = (nowMs - lastProbeMs).coerceAtLeast(0L)
+                val confirmDue = when {
+                    consecutiveRefused > 0 -> msSinceLastProbe >= HOST_REFUSED_CONFIRM_DELAY_MS
+                    consecutiveUnreachable > 0 -> msSinceLastProbe >= HOST_UNREACHABLE_CONFIRM_DELAY_MS
+                    else -> false
+                }
+                val shouldProbe = goodbyeTriggered ||
+                    confirmDue ||
+                    (transportErrorTriggered && msSinceLastProbe >= 800L) ||
+                    shouldProbeHostHeartbeat(
+                        tickCount = tickCount,
+                        secondsSinceLastTraffic = msSinceTraffic / 1000L,
+                        secondsSinceLastProbe = msSinceLastProbe / 1000L,
+                        consecutiveHostFails = consecutiveHostFails,
+                        isScreenInteractive = interactive
+                    )
+
                 if (shouldProbe) {
-                    lastProbeTick = tickCount
+                    lastProbeMs = nowMs
                     val probePort = ports.primaryPortFor(host)
-                    val rtt = probeHostReachabilityMs(host.hostIp, probePort)
-                    if (rtt != null) {
+                    val (outcome, rtt) = probeHostReachabilityWithOutcome(host.hostIp, probePort)
+                    lastProbeOutcome = outcome
+                    if (outcome == HostProbeOutcome.REACHABLE && rtt != null) {
                         latestHostRttMs = rtt
                         consecutiveHostFails = 0
+                        consecutiveRefused = 0
+                        consecutiveUnreachable = 0
                     } else {
                         consecutiveHostFails++
-                        if (consecutiveHostFails >= CONSECUTIVE_FAILS_BEFORE_RECONNECT && activeSettings.autoReconnect) {
-                            launchAutoReconnectLoop(expectedGeneration, host, ports, activeSettings)
+                        if (outcome == HostProbeOutcome.CONNECTION_REFUSED) {
+                            consecutiveRefused++
+                        } else {
+                            consecutiveUnreachable++
+                        }
+                        val hostOffConfirmed = goodbyeTriggered ||
+                            shouldDisconnectOnHostLoss(outcome, consecutiveRefused, consecutiveUnreachable) ||
+                            consecutiveHostFails >= CONSECUTIVE_UNREACHABLE_BEFORE_DISCONNECT
+                        if (hostOffConfirmed) {
+                            handleHostGatewayLost(
+                                expectedGeneration = expectedGeneration,
+                                host = host,
+                                ports = ports,
+                                settings = activeSettings,
+                                outcome = outcome,
+                                networkLost = false
+                            )
                             return@launch
                         }
                     }
                 }
 
+                var sleepMs = computeTickerDelayMs(
+                    isIdleSample = isIdleSample,
+                    millisSinceLastTraffic = msSinceTraffic,
+                    isScreenInteractive = interactive
+                )
+                if (consecutiveHostFails > 0) {
+                    sleepMs = minOf(
+                        sleepMs,
+                        if (lastProbeOutcome == HostProbeOutcome.CONNECTION_REFUSED) {
+                            HOST_REFUSED_CONFIRM_DELAY_MS
+                        } else {
+                            HOST_UNREACHABLE_CONFIRM_DELAY_MS
+                        }
+                    )
+                }
                 tickCount++
-                delay(1000L)
+                withTimeoutOrNull(sleepMs) { tickerWakeChannel.receive() }
             }
+        }
+    }
+
+    private suspend fun handleHostGatewayLost(
+        expectedGeneration: Long,
+        host: DiscoveredRelayHost,
+        ports: ClientPortSelection,
+        settings: ClientVpnDataSettings,
+        outcome: HostProbeOutcome,
+        networkLost: Boolean
+    ) {
+        val (alwaysOn, lockdown) = readSystemAlwaysOnFlags()
+        if (alwaysOn || lockdown) {
+            launchAutoReconnectLoop(expectedGeneration, host, ports, settings)
+        } else {
+            disconnectAfterHostTurnedOff(expectedGeneration, host, ports, settings, outcome, networkLost)
+        }
+    }
+
+    private fun disconnectAfterHostTurnedOff(
+        expectedGeneration: Long,
+        host: DiscoveredRelayHost,
+        ports: ClientPortSelection,
+        settings: ClientVpnDataSettings,
+        outcome: HostProbeOutcome,
+        networkLost: Boolean
+    ) {
+        val keepWatching = settings.autoReconnect
+        synchronized(tunnelLock) {
+            if (tunnelGeneration.get() != expectedGeneration) return
+            tunnelGeneration.incrementAndGet()
+            tearDownTunnelLocked(
+                preserveSelectedHost = false,
+                keepForeground = keepWatching,
+                updateStateToDisconnected = false
+            )
+        }
+        lastDisconnectWasManual = false
+        latestHostRttMs = null
+
+        val reasonText = when {
+            networkLost -> "Wi-Fi / Hotspot connection lost"
+            outcome == HostProbeOutcome.CONNECTION_REFUSED -> "Host Gateway (${host.hostIp}) turned off"
+            else -> "Host Gateway (${host.hostIp}) went offline"
+        }
+        val remainingHosts = _state.value.discoveredHosts.filterNot { it.hostIp == host.hostIp }
+        val detail = if (keepWatching) {
+            "$reasonText — tunnel disconnected. Refreshing in background for Hosts…"
+        } else {
+            "$reasonText — tunnel disconnected."
+        }
+
+        _state.value = _state.value.copy(
+            status = ClientTunnelStatus.DISCONNECTED,
+            isScanning = false,
+            activeHost = null,
+            discoveredHosts = remainingHosts,
+            selectedHost = remainingHosts.firstOrNull(),
+            currentUpBps = 0L,
+            currentDownBps = 0L,
+            activeTcpSessions = 0,
+            hostLatencyMs = null,
+            reconnectAttempts = 0,
+            isWaitingForHost = false,
+            autoConnectWatchActive = keepWatching,
+            uptimeSeconds = 0L,
+            statusDetail = detail,
+            errorMessage = null
+        )
+        requestTileRefresh()
+        com.example.network.GatewayTelemetryStore.recordPolicyAuditEvent(
+            target = "Client Auto-Disconnect",
+            detail = detail
+        )
+
+        if (keepWatching) {
+            updateNotification("Disconnected • Refreshing for Hosts…")
+            launchBackgroundHostWatchLoop(host, ports)
+        } else {
+            unregisterWifiWakeupCallback()
+            stopSelf()
+        }
+    }
+
+    private fun launchBackgroundHostWatchLoop(
+        lastHost: DiscoveredRelayHost,
+        initialPorts: ClientPortSelection
+    ) {
+        backgroundWatchJob?.cancel()
+        registerWifiWakeupCallback()
+        backgroundWatchJob = serviceScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+            val beaconWakeJob = launch(ProxyConcurrencyPools.acceptorDispatcher) {
+                val sock = runCatching {
+                    DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(InetSocketAddress("0.0.0.0", HostBeaconBroadcaster.BEACON_PORT))
+                    }
+                }.getOrNull() ?: return@launch
+                bgBeaconListenerSocket = sock
+                try {
+                    val buf = ByteArray(512)
+                    val pkt = DatagramPacket(buf, buf.size)
+                    while (isActive && !sock.isClosed) {
+                        try {
+                            pkt.setLength(buf.size)
+                            sock.receive(pkt)
+                            val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                            val senderIp = pkt.address?.hostAddress
+                            if (RelayHostDiscovery.parseBeaconPacket(payload, senderIpFallback = senderIp) != null) {
+                                backgroundWatchWakeChannel.trySend(Unit)
+                            }
+                        } catch (_: Exception) {
+                            if (sock.isClosed) break
+                        }
+                    }
+                } finally {
+                    bgBeaconListenerSocket = null
+                    runCatching { sock.close() }
+                }
+            }
+
+            try {
+                val repo = GatewayPreferencesRepository.getInstance(applicationContext)
+                var attempt = 0
+                while (isActive && tunInterface == null) {
+                    attempt++
+                    val cfg = runCatching { repo.configFlow.first() }.getOrDefault(com.example.model.GatewayConfig())
+                    val localGatewayRunning = GatewayTelemetryStore.telemetry.value.status.let {
+                        it == GatewayStatus.RUNNING || it == GatewayStatus.STARTING
+                    }
+                    if (cfg.appRole != AppRole.CLIENT ||
+                        !cfg.clientAutoReconnect ||
+                        lastDisconnectWasManual ||
+                        localGatewayRunning
+                    ) {
+                        _state.value = _state.value.copy(
+                            autoConnectWatchActive = false,
+                            statusDetail = "Disconnected. Tap Connect whenever connected to the Host's Wi-Fi."
+                        )
+                        if (isForegroundActive) {
+                            runCatching { ServiceCompat.stopForeground(this@ClientProxyVpnService, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                            isForegroundActive = false
+                            lastNotifiedText = null
+                        }
+                        unregisterWifiWakeupCallback()
+                        stopSelf()
+                        return@launch
+                    }
+
+                    val livePorts = if (attempt == 1) initialPorts else cfg.clientPortSelection
+                    val hasLan = hasLocalLanOrWifiNetwork()
+                    if (hasLan) {
+                        val savedHintIp = cfg.lastClientHostIp.ifBlank { lastHost.hostIp }
+                        val discovered = runCatching {
+                            RelayHostDiscovery.discoverHosts(
+                                context = applicationContext,
+                                lastSavedHostIp = savedHintIp,
+                                defaultHttpPort = cfg.lastClientHttpPort,
+                                defaultSocksPort = cfg.lastClientSocksPort,
+                                defaultDnsPort = cfg.lastClientDnsPort,
+                                protectSocket = { protect(it) },
+                                protectDatagram = { protect(it) }
+                            )
+                        }.getOrDefault(emptyList())
+
+                        val compatible = discovered.firstOrNull { !it.hasBlockingIssueFor(livePorts) }
+                        if (compatible != null && runCatching { prepare(applicationContext) == null }.getOrDefault(false)) {
+                            beaconWakeJob.cancel()
+                            runCatching { bgBeaconListenerSocket?.close() }
+                            bgBeaconListenerSocket = null
+
+                            runCatching {
+                                repo.updateConfig { latest ->
+                                    latest.copy(
+                                        lastClientHostIp = compatible.hostIp,
+                                        lastClientHttpPort = compatible.httpPort,
+                                        lastClientSocksPort = compatible.socksPort,
+                                        lastClientDnsPort = compatible.dnsPort
+                                    )
+                                }
+                            }
+                            updateDiscoveredHosts(
+                                hosts = discovered,
+                                isScanning = false,
+                                statusDetail = "Found RelayGate Host ${compatible.hostIp} — auto-connecting…"
+                            )
+                            GatewayTelemetryStore.recordPolicyAuditEvent(
+                                target = "Client Auto-Connect",
+                                detail = "Auto-connected to discovered Host ${compatible.hostIp} (${livePorts.shortLabel})"
+                            )
+                            establishTunnel(compatible, livePorts, cfg.clientDataSettings, isReconnect = true)
+                            return@launch
+                        } else {
+                            val watchDetail = when {
+                                discovered.isNotEmpty() ->
+                                    "Found ${discovered.size} Host(s), waiting for compatible ${livePorts.shortLabel}…"
+                                else ->
+                                    "Disconnected • Scanning Wi-Fi in background for RelayGate Hosts…"
+                            }
+                            updateDiscoveredHosts(
+                                hosts = discovered,
+                                isScanning = false,
+                                statusDetail = watchDetail
+                            )
+                        }
+                    } else {
+                        updateDiscoveredHosts(
+                            hosts = emptyList(),
+                            isScanning = false,
+                            statusDetail = "Disconnected • Waiting for Wi-Fi connection to scan for Hosts…"
+                        )
+                        updateNotification("Disconnected • Waiting for Wi-Fi")
+                    }
+
+                    val screenInteractive = isScreenInteractive()
+                    if (!screenInteractive && !hasLan) {
+                        // Zero periodic wakeups while screen is off without Wi-Fi/LAN;
+                        // NetworkCallback / UDP beacon / SCREEN_ON wake immediately.
+                        backgroundWatchWakeChannel.receive()
+                    } else {
+                        val waitMs = computeBackgroundDiscoveryIntervalMs(
+                            attempt = attempt,
+                            hasWifiOrLan = hasLan,
+                            isScreenInteractive = screenInteractive
+                        )
+                        withTimeoutOrNull(waitMs) { backgroundWatchWakeChannel.receive() }
+                    }
+                }
+            } finally {
+                beaconWakeJob.cancel()
+                runCatching { bgBeaconListenerSocket?.close() }
+                bgBeaconListenerSocket = null
+            }
+        }
+    }
+
+    private fun startHostGoodbyeListener(expectedGeneration: Long, hostIp: String) {
+        hostGoodbyeJob?.cancel()
+        runCatching { goodbyeListenerSocket?.close() }
+        goodbyeListenerSocket = null
+
+        hostGoodbyeJob = serviceScope.launch(ProxyConcurrencyPools.acceptorDispatcher) {
+            val sock = runCatching {
+                DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress("0.0.0.0", HostBeaconBroadcaster.BEACON_PORT))
+                }
+            }.getOrNull() ?: return@launch
+            goodbyeListenerSocket = sock
+            try {
+                val buf = ByteArray(512)
+                val pkt = DatagramPacket(buf, buf.size)
+                while (isActive && !sock.isClosed && tunnelGeneration.get() == expectedGeneration) {
+                    try {
+                        pkt.setLength(buf.size)
+                        sock.receive(pkt)
+                        val senderIp = pkt.address?.hostAddress
+                        val payload = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                        val stoppedIp = RelayHostDiscovery.parseGoodbyeHostIp(payload, senderIpFallback = senderIp)
+                        if (stoppedIp == hostIp && tunnelGeneration.get() == expectedGeneration) {
+                            urgentHostGoodbyeReceived.set(true)
+                            tickerWakeChannel.trySend(Unit)
+                        }
+                    } catch (_: Exception) {
+                        if (sock.isClosed) break
+                    }
+                }
+            } finally {
+                goodbyeListenerSocket = null
+                runCatching { sock.close() }
+            }
+        }
+    }
+
+    private fun notifyHostTransportError() {
+        if (tunInterface == null) return
+        val now = System.currentTimeMillis()
+        val prev = lastTransportErrorWakeMs.get()
+        if (now - prev >= 1_000L && lastTransportErrorWakeMs.compareAndSet(prev, now)) {
+            urgentHostCheckRequested.set(true)
+            tickerWakeChannel.trySend(Unit)
         }
     }
 
@@ -1344,6 +1905,7 @@ class ClientProxyVpnService : VpnService() {
                     isLockdownEnabled = curLockdown,
                     lockdownRulesEnforced = curLockdown,
                     isWaitingForHost = curAlwaysOn || curLockdown,
+                    autoConnectWatchActive = false,
                     currentUpBps = 0L,
                     currentDownBps = 0L,
                     activeTcpSessions = 0,
@@ -1381,24 +1943,22 @@ class ClientProxyVpnService : VpnService() {
                     return@launch
                 }
 
-                // Periodically scan Wi-Fi in case the Host phone's LAN IP changed while Always-On is waiting
-                if (curAlwaysOn && attempt % 3 == 0) {
-                    val discovered = RelayHostDiscovery.discoverHosts(
-                        context = applicationContext,
-                        lastSavedHostIp = host.hostIp,
-                        defaultHttpPort = host.httpPort,
-                        defaultSocksPort = host.socksPort,
-                        defaultDnsPort = host.dnsPort,
-                        protectSocket = { protect(it) },
-                        protectDatagram = { protect(it) }
-                    )
-                    val fallbackHost = discovered.firstOrNull { !it.hasBlockingIssueFor(ports) }
-                    if (fallbackHost != null) {
-                        if (!isActive) return@launch
-                        updateDiscoveredHosts(discovered, isScanning = false)
-                        establishTunnel(fallbackHost, ports, settings, isReconnect = true)
-                        return@launch
-                    }
+                // Refresh LAN/Hotspot Host discovery in case Host IP changed or another Host came online
+                val discovered = RelayHostDiscovery.discoverHosts(
+                    context = applicationContext,
+                    lastSavedHostIp = host.hostIp,
+                    defaultHttpPort = host.httpPort,
+                    defaultSocksPort = host.socksPort,
+                    defaultDnsPort = host.dnsPort,
+                    protectSocket = { protect(it) },
+                    protectDatagram = { protect(it) }
+                )
+                val fallbackHost = discovered.firstOrNull { !it.hasBlockingIssueFor(ports) }
+                if (fallbackHost != null) {
+                    if (!isActive) return@launch
+                    updateDiscoveredHosts(discovered, isScanning = false)
+                    establishTunnel(fallbackHost, ports, settings, isReconnect = true)
+                    return@launch
                 }
             }
 
@@ -1411,16 +1971,27 @@ class ClientProxyVpnService : VpnService() {
     private suspend fun probeHostReachabilityMs(
         hostIp: String,
         port: Int
-    ): Long? = withContext(ProxyConcurrencyPools.controlPlaneDispatcher) {
+    ): Long? {
+        val (outcome, rtt) = probeHostReachabilityWithOutcome(hostIp, port)
+        return if (outcome == HostProbeOutcome.REACHABLE) rtt else null
+    }
+
+    private suspend fun probeHostReachabilityWithOutcome(
+        hostIp: String,
+        port: Int
+    ): Pair<HostProbeOutcome, Long?> = withContext(ProxyConcurrencyPools.controlPlaneDispatcher) {
         val startNanos = System.nanoTime()
-        runCatching {
+        try {
             // Lightweight protected TCP probe on the Host's active HTTP, SOCKS5, or DoH TCP listener
             Socket().use { s ->
                 protect(s)
                 s.connect(InetSocketAddress(InetAddress.getByName(hostIp), port), 1_800)
             }
-            ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
-        }.getOrNull()
+            val rtt = ((System.nanoTime() - startNanos) / 1_000_000L).coerceAtLeast(1L)
+            HostProbeOutcome.REACHABLE to rtt
+        } catch (err: Throwable) {
+            classifyTcpConnectFailure(err) to null
+        }
     }
 
     private fun currentActiveStreamCount(): Int =
@@ -1443,28 +2014,64 @@ class ClientProxyVpnService : VpnService() {
         }
     }
 
-    private fun acquireRadioLocks() {
-        runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            if (wm != null && wifiLock == null) {
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = wm.createWifiLock(mode, "RelayGate:ClientLowLatency").apply {
-                    setReferenceCounted(false)
-                    acquire()
+    private fun isScreenInteractive(): Boolean =
+        runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+
+    private fun markTrafficActivity() {
+        if (radioLocksHeld) {
+            if (!trafficSeenSinceTick.get()) {
+                trafficSeenSinceTick.compareAndSet(false, true)
+            }
+            return
+        }
+        if (tunInterface != null) {
+            lastTrafficActivityMs = System.currentTimeMillis()
+            trafficSeenSinceTick.compareAndSet(false, true)
+            if (pendingRadioLockAcquire.compareAndSet(false, true)) {
+                PowerModeCoordinator.reportWorkload(clientConnected = true, trafficPulse = true)
+                serviceScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+                    try {
+                        acquireRadioLocks()
+                        tickerWakeChannel.trySend(Unit)
+                    } finally {
+                        pendingRadioLockAcquire.set(false)
+                    }
                 }
             }
         }
-        refreshWakeLock()
     }
 
-    private fun refreshWakeLock() {
+    private fun acquireRadioLocks() {
+        synchronized(radioLockSync) {
+            if (tunInterface == null) return
+            runCatching {
+                val wm = wifiManager
+                if (wm != null) {
+                    val wl = wifiLock ?: wm.createWifiLock(
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        } else {
+                            @Suppress("DEPRECATION")
+                            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                        },
+                        "RelayGate:ClientLowLatency"
+                    ).apply {
+                        setReferenceCounted(false)
+                        wifiLock = this
+                    }
+                    if (!wl.isHeld) {
+                        wl.acquire()
+                    }
+                }
+            }
+            refreshWakeLockLocked()
+            radioLocksHeld = true
+        }
+    }
+
+    private fun refreshWakeLockLocked() {
         runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val pm = powerManager ?: return
             val wl = wakeLock ?: pm.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
                 "RelayGate:ClientTunnelKeepalive"
@@ -1478,14 +2085,29 @@ class ClientProxyVpnService : VpnService() {
     }
 
     private fun releaseRadioLocks() {
-        runCatching {
-            wifiLock?.let { if (it.isHeld) it.release() }
+        synchronized(radioLockSync) {
+            radioLocksHeld = false
+            runCatching {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            }
+            runCatching {
+                wakeLock?.let { if (it.isHeld) it.release() }
+            }
         }
-        wifiLock = null
-        runCatching {
-            wakeLock?.let { if (it.isHeld) it.release() }
-        }
-        wakeLock = null
+    }
+
+    private fun openProtectedUpstreamSocket(): Socket {
+        var channel: java.nio.channels.SocketChannel? = null
+        val nioSock = runCatching {
+            java.nio.channels.SocketChannel.open().also { ch ->
+                channel = ch
+                protect(ch.socket())
+            }.socket()
+        }.onFailure {
+            runCatching { channel?.close() }
+        }.getOrNull()
+        if (nioSock != null) return nioSock
+        return Socket().also { protect(it) }
     }
 
     private fun startLocalLoopbackProxyForwarder(server: ServerSocket, host: DiscoveredRelayHost) {
@@ -1494,11 +2116,16 @@ class ClientProxyVpnService : VpnService() {
             val hostAddr = runCatching { InetAddress.getByName(host.hostIp) }.getOrNull()
                 ?: return@launch
             val hostEndpoint = InetSocketAddress(hostAddr, host.httpPort)
+            val serverChannel = server.channel
             while (isActive && !server.isClosed) {
                 try {
-                    val localClient = server.accept()
+                    val localClient = if (serverChannel != null) {
+                        serverChannel.accept()?.socket() ?: continue
+                    } else {
+                        server.accept()
+                    }
                     activeForwardSockets.add(localClient)
-                    val forwardJob = serviceScope.launch(ProxyConcurrencyPools.relayDataDispatcher) {
+                    val forwardJob = serviceScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
                         try {
                             forwardLoopbackProxyClient(localClient, hostEndpoint)
                         } finally {
@@ -1516,38 +2143,57 @@ class ClientProxyVpnService : VpnService() {
     }
 
     private suspend fun forwardLoopbackProxyClient(localClient: Socket, hostEndpoint: InetSocketAddress) {
-        val upstream = Socket()
+        val upstream = openProtectedUpstreamSocket()
         activeForwardSockets.add(upstream)
         activeLoopbackStreams.incrementAndGet()
+        markTrafficActivity()
         try {
-            protect(upstream)
             SocketRelayEngine.tuneSocket(localClient, idleTimeoutMs = 120_000)
             SocketRelayEngine.tuneSocket(upstream, idleTimeoutMs = 120_000)
             upstream.connect(hostEndpoint, 5_000)
             tcpStreams.incrementAndGet()
 
-            coroutineScope {
-                val down = launch(ProxyConcurrencyPools.relayDataDispatcher) {
-                    val cleanEof = pipeBytesAdaptive(upstream.getInputStream(), localClient.getOutputStream(), isUpload = false)
-                    if (cleanEof) {
-                        runCatching { localClient.shutdownOutput() }
-                    } else {
-                        // Fail-fast close unblocks the uplink coroutine if upstream reset/timed out
-                        runCatching { localClient.close() }
-                        runCatching { upstream.close() }
+            val localCh = localClient.channel
+            val upstreamCh = upstream.channel
+            if (localCh != null && upstreamCh != null) {
+                com.example.network.NioSocketReactor.shared.spliceSuspended(
+                    clientChannel = localCh,
+                    remoteChannel = upstreamCh,
+                    clientIp = "127.0.0.1",
+                    recordTelemetry = false,
+                    onTrafficBytes = { up, down ->
+                        if (up > 0L) bytesUp.addAndGet(up)
+                        if (down > 0L) bytesDown.addAndGet(down)
+                        if (up > 0L || down > 0L) markTrafficActivity()
                     }
+                )
+            } else {
+                coroutineScope {
+                    val down = launch(ProxyConcurrencyPools.relayDataDispatcher) {
+                        val cleanEof = pipeBytesAdaptive(upstream.getInputStream(), localClient.getOutputStream(), isUpload = false)
+                        if (cleanEof) {
+                            runCatching { localClient.shutdownOutput() }
+                        } else {
+                            // Fail-fast close unblocks the uplink coroutine if upstream reset/timed out
+                            runCatching { localClient.close() }
+                            runCatching { upstream.close() }
+                        }
+                    }
+                    val cleanUpEof = pipeBytesAdaptive(localClient.getInputStream(), upstream.getOutputStream(), isUpload = true)
+                    if (cleanUpEof) {
+                        runCatching { upstream.shutdownOutput() }
+                    } else {
+                        runCatching { upstream.close() }
+                        runCatching { localClient.close() }
+                    }
+                    down.join()
                 }
-                val cleanUpEof = pipeBytesAdaptive(localClient.getInputStream(), upstream.getOutputStream(), isUpload = true)
-                if (cleanUpEof) {
-                    runCatching { upstream.shutdownOutput() }
-                } else {
-                    runCatching { upstream.close() }
-                    runCatching { localClient.close() }
-                }
-                down.join()
             }
-        } catch (_: Exception) {
+        } catch (err: Exception) {
             // Client closed or Host unreachable
+            if (err is ConnectException || err is NoRouteToHostException || err is SocketTimeoutException) {
+                notifyHostTransportError()
+            }
         } finally {
             activeLoopbackStreams.decrementAndGet()
             activeForwardSockets.remove(upstream)
@@ -1574,6 +2220,7 @@ class ClientProxyVpnService : VpnService() {
                 output.write(buf, 0, n)
                 totalTransferred += n.toLong()
                 if (isUpload) bytesUp.addAndGet(n.toLong()) else bytesDown.addAndGet(n.toLong())
+                markTrafficActivity()
             }
             runCatching { output.flush() }
             true
@@ -1599,6 +2246,13 @@ class ClientProxyVpnService : VpnService() {
         }
     }
 
+    private fun cancelBackgroundWatchLocked() {
+        backgroundWatchJob?.cancel()
+        backgroundWatchJob = null
+        runCatching { bgBeaconListenerSocket?.close() }
+        bgBeaconListenerSocket = null
+    }
+
     private fun tearDownTunnelLocked(
         preserveSelectedHost: Boolean = true,
         keepForeground: Boolean = false,
@@ -1606,6 +2260,10 @@ class ClientProxyVpnService : VpnService() {
     ) {
         tickerJob?.cancel()
         tickerJob = null
+        hostGoodbyeJob?.cancel()
+        hostGoodbyeJob = null
+        runCatching { goodbyeListenerSocket?.close() }
+        goodbyeListenerSocket = null
         localProxyAcceptJob?.cancel()
         localProxyAcceptJob = null
         activeForwardJobs.forEach { it.cancel() }
@@ -1626,7 +2284,9 @@ class ClientProxyVpnService : VpnService() {
         appliedHost = null
         appliedPorts = null
         appliedSettings = null
+        trafficSeenSinceTick.set(false)
         releaseRadioLocks()
+        PowerModeCoordinator.reportWorkload(clientConnected = false, activeStreams = 0)
 
         if (updateStateToDisconnected) {
             unregisterWifiWakeupCallback()
@@ -1641,6 +2301,7 @@ class ClientProxyVpnService : VpnService() {
                 hostLatencyMs = null,
                 reconnectAttempts = 0,
                 isWaitingForHost = false,
+                autoConnectWatchActive = false,
                 uptimeSeconds = 0L,
                 statusDetail = "Disconnected. Tap Connect whenever connected to the Host's Wi-Fi."
             )
@@ -1669,6 +2330,7 @@ class ClientProxyVpnService : VpnService() {
         alwaysOnAcquireJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        cancelBackgroundWatchLocked()
         unregisterWifiWakeupCallback()
         tearDownTunnel()
         stopSelf()
@@ -1681,6 +2343,7 @@ class ClientProxyVpnService : VpnService() {
         alwaysOnAcquireJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        cancelBackgroundWatchLocked()
         unregisterWifiWakeupCallback()
         tearDownTunnel()
         serviceScope.cancel()

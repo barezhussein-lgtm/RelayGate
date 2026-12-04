@@ -80,7 +80,7 @@ object DomainRoutingEngine {
 
     private class CompiledDomainIndex(
         val rulesRef: List<DomainRoutingRule>,
-        val byBase: HashMap<String, DomainRoutingRule>
+        val trie: DomainValueTrie<DomainRoutingRule>
     )
 
     private data class PacCacheKey(
@@ -109,46 +109,32 @@ object DomainRoutingEngine {
         if (cached != null && cached.rulesRef === rules) {
             return cached
         }
-        val byBase = HashMap<String, DomainRoutingRule>(rules.size * 2)
+        val builder = DomainValueTrie.Builder<DomainRoutingRule>()
         for (i in 0 until rules.size) {
             val rule = rules[i]
-            val base = rule.pattern.lowercase().removePrefix("*.").trimEnd('.')
-            if (base.isEmpty()) continue
-            val existing = byBase[base]
-            if (existing == null || (!rule.pattern.startsWith("*.") && existing.pattern.startsWith("*."))) {
-                byBase[base] = rule
-            }
+            val clean = rule.pattern.trim().lowercase().trimEnd('.')
+            if (clean.isEmpty()) continue
+            builder.insert(
+                pattern = clean,
+                value = rule,
+                preferExactOverWildcard = true
+            )
         }
-        val built = CompiledDomainIndex(rules, byBase)
+        val built = CompiledDomainIndex(rules, builder.build())
         compiledDomainCache = built
         return built
     }
 
     /**
-     * Evaluates a target host against configured domain routing rules in O(domain labels).
+     * Evaluates a target host against configured domain routing rules in O(hostname length).
      * More specific (longer suffix) rules take precedence over broader wildcards, and exact
      * patterns take precedence over wildcards of equal base length.
      */
     fun matchRule(host: String, rules: List<DomainRoutingRule>): DomainRoutingRule? {
-        if (rules.isEmpty()) return null
-        val normalizedHost = host.trim()
-            .lowercase()
-            .substringBefore(":")
-            .trimEnd('.')
-        if (normalizedHost.isEmpty()) return null
-
-        val byBase = getCompiledDomainIndex(rules).byBase
-        if (byBase.isEmpty()) return null
-
-        byBase[normalizedHost]?.let { return it }
-
-        var dotIdx = normalizedHost.indexOf('.')
-        while (dotIdx >= 0 && dotIdx + 1 < normalizedHost.length) {
-            val suffix = normalizedHost.substring(dotIdx + 1)
-            byBase[suffix]?.let { return it }
-            dotIdx = normalizedHost.indexOf('.', dotIdx + 1)
-        }
-        return null
+        if (rules.isEmpty() || host.isBlank()) return null
+        val trie = getCompiledDomainIndex(rules).trie
+        if (trie.isEmpty()) return null
+        return trie.match(host)
     }
 
     val SPEEDTEST_BYPASS_PRESETS: List<com.example.model.SpeedtestBypassPreset> = listOf(

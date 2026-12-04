@@ -87,13 +87,18 @@ fun AppRoleSwitcherBar(
     onSelectRole: (AppRole) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val semantic = RelayTheme.semanticColors
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("app_role_switcher"),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = if (semantic.isAmoled || !semantic.isDark) {
+            BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+        } else {
+            null
+        }
     ) {
         Row(
             modifier = Modifier
@@ -107,7 +112,8 @@ fun AppRoleSwitcherBar(
                 selected = selectedRole == AppRole.HOST,
                 activeDot = hostRunning,
                 selectedContainer = MaterialTheme.colorScheme.primaryContainer,
-                selectedContent = MaterialTheme.colorScheme.primary,
+                selectedContent = MaterialTheme.colorScheme.onPrimaryContainer,
+                activeDotColor = MaterialTheme.colorScheme.primary,
                 testTag = "role_switch_host",
                 onClick = { onSelectRole(AppRole.HOST) },
                 modifier = Modifier.weight(1f)
@@ -118,7 +124,8 @@ fun AppRoleSwitcherBar(
                 selected = selectedRole == AppRole.CLIENT,
                 activeDot = clientConnected,
                 selectedContainer = MaterialTheme.colorScheme.secondaryContainer,
-                selectedContent = MaterialTheme.colorScheme.secondary,
+                selectedContent = MaterialTheme.colorScheme.onSecondaryContainer,
+                activeDotColor = MaterialTheme.colorScheme.secondary,
                 testTag = "role_switch_client",
                 onClick = { onSelectRole(AppRole.CLIENT) },
                 modifier = Modifier.weight(1f)
@@ -135,12 +142,13 @@ private fun RolePillItem(
     activeDot: Boolean,
     selectedContainer: androidx.compose.ui.graphics.Color,
     selectedContent: androidx.compose.ui.graphics.Color,
+    activeDotColor: androidx.compose.ui.graphics.Color,
     testTag: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val bg by animateColorAsState(
-        targetValue = if (selected) selectedContainer else MaterialTheme.colorScheme.surfaceContainer,
+        targetValue = if (selected) selectedContainer else androidx.compose.ui.graphics.Color.Transparent,
         label = "rolePillBg"
     )
     val fg by animateColorAsState(
@@ -151,10 +159,10 @@ private fun RolePillItem(
     Surface(
         modifier = modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag(testTag),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = bg
     ) {
         Row(
@@ -177,11 +185,16 @@ private fun RolePillItem(
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 color = fg,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
             if (activeDot) {
                 Spacer(Modifier.width(6.dp))
-                StatusPulseDot(isActive = true)
+                StatusPulseDot(
+                    isActive = true,
+                    activeColor = activeDotColor,
+                    modifier = Modifier.size(12.dp)
+                )
             }
         }
     }

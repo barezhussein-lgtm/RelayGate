@@ -58,10 +58,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
+import com.example.network.PowerModeCoordinator
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.ThroughputSample
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.RelayTheme
+import com.example.ui.theme.tabularMono
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -106,12 +113,13 @@ fun formatUptime(totalSeconds: Long): String {
 fun SectionHeader(
     title: String,
     modifier: Modifier = Modifier,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
     trailing: @Composable (() -> Unit)? = null
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -120,14 +128,16 @@ fun SectionHeader(
                 .width(3.dp)
                 .height(14.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
+                .background(accentColor.copy(alpha = 0.9f))
         )
         Text(
             text = title.uppercase(Locale.US),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            letterSpacing = 1.0.sp,
+            letterSpacing = 1.1.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
         trailing?.invoke()
@@ -141,11 +151,17 @@ fun StatusPulseDot(
     inactiveColor: Color = MaterialTheme.colorScheme.outline,
     modifier: Modifier = Modifier
 ) {
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val powerState by PowerModeCoordinator.state.collectAsStateWithLifecycle()
+    val animatePulse = isActive &&
+        lifecycleState.isAtLeast(Lifecycle.State.STARTED) &&
+        powerState.screenInteractive
+
     Box(
         modifier = modifier.size(16.dp),
         contentAlignment = Alignment.Center
     ) {
-        if (isActive) {
+        if (animatePulse) {
             ActivePulseHalo(activeColor = activeColor)
         }
         Box(
@@ -162,7 +178,7 @@ private fun ActivePulseHalo(activeColor: Color) {
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 0.7f,
-        targetValue = 1.3f,
+        targetValue = 1.35f,
         animationSpec = infiniteRepeatable(
             animation = tween(1400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
@@ -205,10 +221,8 @@ fun ProtocolPill(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.tabularMono(FontWeight.SemiBold),
             color = contentColor,
-            fontFamily = JetBrainsMonoFontFamily,
-            fontWeight = FontWeight.SemiBold,
             letterSpacing = 0.35.sp,
             maxLines = 1,
             softWrap = false,
@@ -219,8 +233,7 @@ fun ProtocolPill(
 
 /**
  * Compact, accessible Material 3 selectable choice chip designed for multi-option rows.
- * Unlike default FilterChip (which reserves 32dp+ horizontal padding and clips medium labels),
- * this keeps comfortable touch targets (>=48dp) while rendering complete, unclipped text.
+ * Keeps comfortable touch targets (>=48dp) while rendering complete, unclipped text.
  */
 @Composable
 fun CompactChoiceChip(
@@ -231,6 +244,7 @@ fun CompactChoiceChip(
     enabled: Boolean = true,
     leadingIcon: ImageVector? = null
 ) {
+    val semantic = RelayTheme.semanticColors
     val containerColor by animateColorAsState(
         targetValue = when {
             !enabled -> MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.45f)
@@ -251,9 +265,10 @@ fun CompactChoiceChip(
     )
     val borderColor by animateColorAsState(
         targetValue = when {
-            !enabled -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+            !enabled -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             selected -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f)
-            else -> MaterialTheme.colorScheme.outlineVariant
+            semantic.isAmoled -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+            else -> Color.Transparent
         },
         animationSpec = tween(180),
         label = "chipBorder"
@@ -262,14 +277,14 @@ fun CompactChoiceChip(
     Surface(
         modifier = modifier
             .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(12.dp))
             .clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = containerColor,
-        border = BorderStroke(if (selected) 1.25.dp else 1.dp, borderColor)
+        border = if (borderColor == Color.Transparent) null else BorderStroke(if (selected) 1.25.dp else 0.75.dp, borderColor)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -280,7 +295,7 @@ fun CompactChoiceChip(
                     tint = contentColor,
                     modifier = Modifier.size(16.dp)
                 )
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(6.dp))
             }
             Text(
                 text = label,
@@ -318,11 +333,21 @@ fun CopyableEndpointBar(
         onCopy()
     }
 
+    val containerColor by animateColorAsState(
+        targetValue = if (copiedRecently) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLowest
+        },
+        animationSpec = tween(180),
+        label = "copyBarBg"
+    )
+
     val borderColor by animateColorAsState(
         targetValue = if (copiedRecently) {
             MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
         } else {
-            MaterialTheme.colorScheme.outlineVariant
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
         },
         animationSpec = tween(180),
         label = "copyBarBorder"
@@ -335,13 +360,13 @@ fun CopyableEndpointBar(
             .clickable(onClick = triggerCopy)
             .testTag(testTag),
         shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        border = BorderStroke(1.dp, borderColor)
+        color = containerColor,
+        border = BorderStroke(if (copiedRecently) 1.25.dp else 0.75.dp, borderColor)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -362,12 +387,9 @@ fun CopyableEndpointBar(
                 )
                 Text(
                     text = value,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontWeight = FontWeight.Medium
-                    ),
+                    style = MaterialTheme.typography.bodyMedium.tabularMono(FontWeight.Medium),
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 3,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -434,7 +456,7 @@ fun ThroughputSparkline(
         val h = size.height
         val padY = 8.dp.toPx()
         val usableH = (h - padY * 2f).coerceAtLeast(1f)
-        val gridLineColor = gridColor.copy(alpha = 0.5f)
+        val gridLineColor = gridColor.copy(alpha = 0.45f)
         val gridStroke = 1.dp.toPx()
 
         for (i in 0..2) {

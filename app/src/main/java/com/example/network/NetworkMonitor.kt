@@ -16,6 +16,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.nio.channels.SocketChannel
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -299,12 +300,23 @@ class NetworkMonitor(context: Context) {
      * Wi-Fi Direct / Hotspot and an external VPN are both active.
      */
     fun createBoundOutboundSocket(bindToVpn: Boolean = true): Socket {
+        val upstream = if (bindToVpn) resolvePreferredUpstreamNetwork() else null
+        var channel: SocketChannel? = null
+        val nioSock = runCatching {
+            SocketChannel.open().also { ch ->
+                channel = ch
+                if (upstream != null) {
+                    upstream.bindSocket(ch.socket())
+                }
+            }.socket()
+        }.onFailure {
+            runCatching { channel?.close() }
+        }.getOrNull()
+        if (nioSock != null) return nioSock
+
         val socket = Socket()
-        if (bindToVpn) {
-            val upstream = resolvePreferredUpstreamNetwork()
-            if (upstream != null) {
-                runCatching { upstream.bindSocket(socket) }
-            }
+        if (upstream != null) {
+            runCatching { upstream.bindSocket(socket) }
         }
         return socket
     }
@@ -315,8 +327,21 @@ class NetworkMonitor(context: Context) {
      * dedicated non-VPN network binding succeeded.
      */
     fun createBypassNonVpnSocket(): Pair<Socket, Boolean> {
-        val socket = Socket()
         val nonVpn = resolveNonVpnUplinkNetwork()
+        var channel: SocketChannel? = null
+        val nioResult = runCatching {
+            SocketChannel.open().also { ch ->
+                channel = ch
+                if (nonVpn != null) {
+                    nonVpn.bindSocket(ch.socket())
+                }
+            }.socket() to (nonVpn != null)
+        }.onFailure {
+            runCatching { channel?.close() }
+        }.getOrNull()
+        if (nioResult != null) return nioResult
+
+        val socket = Socket()
         val bound = if (nonVpn != null) {
             runCatching {
                 nonVpn.bindSocket(socket)

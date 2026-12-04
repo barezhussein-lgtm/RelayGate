@@ -10,15 +10,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.nio.channels.SocketChannel
 import java.util.ArrayDeque
 import java.util.TreeMap
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -83,7 +91,8 @@ class TunPacketRelay(
     quicFastFailover: Boolean = true,
     private val onDnsCacheHit: () -> Unit = {},
     private val onIpv6Blocked: () -> Unit = {},
-    private val onQuicRejected: () -> Unit = {}
+    private val onQuicRejected: () -> Unit = {},
+    private val onHostConnectError: (() -> Unit)? = null
 ) {
     @Volatile
     private var quicFastFailoverEnabled: Boolean = quicFastFailover
@@ -108,10 +117,10 @@ class TunPacketRelay(
         private const val MIN_TCP_MSS = 536
         private const val MAX_TCP_MSS = 1460
         private const val SERVER_WINDOW_SCALE = 7 // 128x scaling
-        private const val UPLOAD_QUEUE_CAPACITY_CHUNKS = 256
+        private const val UPLOAD_QUEUE_CAPACITY_CHUNKS = 1024
         private const val UPLOAD_QUEUE_SOFT_LIMIT_BYTES = 512 * 1024
         private const val MAX_OUT_OF_ORDER_SEGMENTS = 16
-        private const val MAX_IN_FLIGHT_BYTES = 256 * 1024L
+        private const val MAX_IN_FLIGHT_BYTES = 1024 * 1024L
         private const val MIN_SEND_WINDOW_BYTES = 8 * 1024L
         private const val TUN_READ_BUFFER_SIZE = 32_768
         private const val BULK_PROMOTION_THRESHOLD_BYTES = 64 * 1024L
@@ -465,8 +474,14 @@ class TunPacketRelay(
         internal const val SWEEPER_ACTIVE_INTERVAL_MS = 250L
         internal const val SWEEPER_IDLE_INTERVAL_MS = 2_000L
 
-        internal fun computeSweeperDelayMs(activeSessionCount: Int): Long =
-            if (activeSessionCount > 0) SWEEPER_ACTIVE_INTERVAL_MS else SWEEPER_IDLE_INTERVAL_MS
+        internal fun computeSweeperDelayMs(
+            activeSessionCount: Int,
+            hasUnackedSegments: Boolean = true
+        ): Long = if (activeSessionCount > 0 && hasUnackedSegments) {
+            SWEEPER_ACTIVE_INTERVAL_MS
+        } else {
+            SWEEPER_IDLE_INTERVAL_MS
+        }
 
         fun parseIpv4TcpPacket(packet: ByteArray, length: Int): TunTcpPacket? {
             if (length < 40) return null
@@ -643,6 +658,69 @@ class TunPacketRelay(
             return totalLen
         }
 
+        /**
+         * Zero-intermediate-array IPv4+TCP packet encoder copying payload directly from [payloadBuf]
+         * (`[payloadOffset, payloadOffset + payloadLength)`) into a pre-allocated [out] packet slab.
+         */
+        fun writeIpv4TcpPacketFromByteBuffer(
+            out: ByteArray,
+            srcIp: ByteArray,
+            dstIp: ByteArray,
+            srcPort: Int,
+            dstPort: Int,
+            seqNum: Long,
+            ackNum: Long,
+            flags: Int,
+            payloadBuf: ByteBuffer,
+            payloadOffset: Int,
+            payloadLength: Int,
+            windowSize: Int = 65535
+        ): Int {
+            val ipHeaderLen = 20
+            val tcpHeaderLen = 20
+            val safePayloadLen = payloadLength.coerceAtLeast(0)
+            val totalLen = ipHeaderLen + tcpHeaderLen + safePayloadLen
+
+            out[0] = 0x45
+            out[1] = 0x00
+            writeU16(out, 2, totalLen)
+            writeU16(out, 4, ipIdCounter.getAndIncrement() and 0xFFFF)
+            writeU16(out, 6, 0x4000)
+            out[8] = 64
+            out[9] = PROTOCOL_TCP.toByte()
+            System.arraycopy(srcIp, 0, out, 12, 4)
+            System.arraycopy(dstIp, 0, out, 16, 4)
+            writeU16(out, 10, computeIpHeaderChecksum(out, 0, ipHeaderLen))
+
+            writeU16(out, ipHeaderLen, srcPort)
+            writeU16(out, ipHeaderLen + 2, dstPort)
+            writeU32(out, ipHeaderLen + 4, seqNum)
+            writeU32(out, ipHeaderLen + 8, ackNum)
+            out[ipHeaderLen + 12] = 0x50
+            out[ipHeaderLen + 13] = (flags and 0xFF).toByte()
+            writeU16(out, ipHeaderLen + 14, windowSize.coerceIn(0, 65535))
+            writeU16(out, ipHeaderLen + 16, 0)
+            writeU16(out, ipHeaderLen + 18, 0)
+            if (safePayloadLen > 0) {
+                val dup = payloadBuf.duplicate()
+                dup.position(payloadOffset)
+                dup.get(out, ipHeaderLen + tcpHeaderLen, safePayloadLen)
+            }
+
+            val tcpChecksum = computeTransportChecksumAt(
+                srcIp = srcIp,
+                srcIpOffset = 0,
+                dstIp = dstIp,
+                dstIpOffset = 0,
+                protocol = PROTOCOL_TCP,
+                segment = out,
+                segmentOffset = ipHeaderLen,
+                segmentLen = tcpHeaderLen + safePayloadLen
+            )
+            writeU16(out, ipHeaderLen + 16, tcpChecksum)
+            return totalLen
+        }
+
         fun buildSynAckOptions(mss: Int = TCP_MSS, includeWindowScale: Boolean): ByteArray {
             val safeMss = mss.coerceIn(MIN_TCP_MSS, MAX_TCP_MSS)
             return if (includeWindowScale) {
@@ -775,19 +853,60 @@ class TunPacketRelay(
         val expiresAtMs: Long
     )
 
-    private class UnackedSegment(
+    internal class UnackedSegment(
         val seqStart: Long,
         val payloadLen: Int,
         val packetBytes: ByteArray,
         @Volatile var lastSentMs: Long,
-        @Volatile var retries: Int = 0
+        @Volatile var retries: Int = 0,
+        val packetLength: Int = packetBytes.size,
+        private val pooledLease: PooledByteBuffer? = null
     ) {
         val seqEnd: Long get() = (seqStart + payloadLen.toLong()) and 0xFFFFFFFFL
+        private val refCount = AtomicInteger(1)
+        private val queueReleased = AtomicBoolean(false)
+
+        fun retainForEgress(): Boolean {
+            while (true) {
+                val cur = refCount.get()
+                if (cur <= 0) return false
+                if (refCount.compareAndSet(cur, cur + 1)) return true
+            }
+        }
+
+        fun releaseEgressRef() {
+            if (refCount.decrementAndGet() == 0) {
+                pooledLease?.close()
+            }
+        }
+
+        fun releaseFromUnackedQueue() {
+            if (queueReleased.compareAndSet(false, true)) {
+                if (refCount.decrementAndGet() == 0) {
+                    pooledLease?.close()
+                }
+            }
+        }
+    }
+
+    private class TunEgressItem(
+        val bytes: ByteArray,
+        val length: Int,
+        val pooledSegment: UnackedSegment? = null,
+        val pooledLease: PooledByteBuffer? = null
+    )
+
+    internal enum class MuxState {
+        CONNECTING,
+        SOCKS_WRITING,
+        SOCKS_READING,
+        ESTABLISHED,
+        FALLBACK_BLOCKING
     }
 
     private val maxTcpMss: Int = (mtu.coerceIn(1280, 1500) - 40).coerceIn(MIN_TCP_MSS, MAX_TCP_MSS)
 
-    private inner class TcpSession(
+    internal inner class TcpSession(
         val key: Long,
         val clientIp: ByteArray,
         val remoteIp: ByteArray,
@@ -807,7 +926,12 @@ class TunPacketRelay(
         val rxLock = Any()
         @Volatile var clientNextExpectedSeq: Long = (initialClientSeq + 1L) and 0xFFFFFFFFL
         val outOfOrderSegments = TreeMap<Long, ByteArray>(Comparator { a, b -> seqDiff(a, b) })
-        val uploadChannel = Channel<ByteArray>(capacity = UPLOAD_QUEUE_CAPACITY_CHUNKS)
+        val nioUploadChunks = ArrayDeque<ByteArray>()
+        var nioHeadOffset: Int = 0
+        var uploadWriteArmed: Boolean = false
+        var upstreamOutputShutdown: Boolean = false
+        @Volatile var useNioMux: Boolean = false
+        val uploadChannel: Channel<ByteArray> by lazy { Channel(capacity = UPLOAD_QUEUE_CAPACITY_CHUNKS) }
         val queuedUploadBytes = AtomicInteger(0)
         @Volatile var advertisedZeroWindow: Boolean = false
         @Volatile var clientFinReceived: Boolean = false
@@ -819,14 +943,26 @@ class TunPacketRelay(
         val initialServerSeq: Long = (System.nanoTime() and 0x7FFFFFFFL)
         @Volatile var serverSeq: Long = initialServerSeq
         @Volatile var clientAckedSeq: Long = (initialServerSeq + 1L) and 0xFFFFFFFFL
-        @Volatile var clientWindowBytes: Long = initialClientWindow.toLong().coerceAtLeast(MIN_SEND_WINDOW_BYTES)
+        @Volatile var clientWindowBytes: Long = initialClientWindow.toLong().coerceIn(0L, MAX_IN_FLIGHT_BYTES)
         val unackedSegments = ArrayDeque<UnackedSegment>()
         @Volatile var dupAckCount: Int = 0
         @Volatile var serverFinSent: Boolean = false
+        @Volatile var downloadPausedForWindow: Boolean = false
         @Volatile var windowSignal: CompletableDeferred<Unit> = CompletableDeferred()
 
         @Volatile var synAckSent: Boolean = false
         @Volatile var socket: Socket? = null
+        @Volatile var channel: SocketChannel? = null
+        @Volatile var selectionKey: SelectionKey? = null
+        @Volatile var muxState: MuxState = MuxState.CONNECTING
+        @Volatile var connectStartNano: Long = System.nanoTime()
+        @Volatile var finSentNano: Long = 0L
+        var totalDownBytes: Long = 0L
+        var socksWriteBuf: ByteBuffer? = null
+        var socksReplyBuf: ByteArray? = null
+        var socksReplyRead: Int = 0
+        var socksBindExpectedTotal: Int = -1
+        @Volatile var upstreamInputClosed: Boolean = false
         @Volatile var readerJob: Job? = null
         @Volatile var writerJob: Job? = null
         @Volatile var lastActivityMs: Long = System.currentTimeMillis()
@@ -837,44 +973,54 @@ class TunPacketRelay(
         fun advertisedReceiveWindow(): Int {
             val availBytes = (UPLOAD_QUEUE_SOFT_LIMIT_BYTES - queuedUploadBytes.get()).coerceAtLeast(0)
             val scaled = (availBytes ushr serverWindowShift).coerceIn(0, 65535)
-            advertisedZeroWindow = (scaled == 0)
+            // SWS avoidance: advertise 0 instead of a sub-MSS sliver so sender waits for a full segment window
+            if ((scaled shl serverWindowShift) < effectiveMss) {
+                advertisedZeroWindow = true
+                return 0
+            }
+            advertisedZeroWindow = false
             return scaled
         }
 
         fun effectiveSendWindow(): Long =
-            clientWindowBytes.coerceIn(MIN_SEND_WINDOW_BYTES, MAX_IN_FLIGHT_BYTES)
+            clientWindowBytes.coerceIn(0L, MAX_IN_FLIGHT_BYTES)
 
-        fun availableSendWindow(): Long {
+        internal fun availableSendWindowLocked(): Long {
+            val diff = seqDiff(serverSeq, clientAckedSeq)
+            val inFlight = if (diff > 0) diff.toLong() else 0L
+            return (effectiveSendWindow() - inFlight).coerceAtLeast(0L)
+        }
+
+        fun hasUnackedSegments(): Boolean = synchronized(txLock) { unackedSegments.isNotEmpty() }
+
+        fun recordSentSegmentBatch(segments: List<UnackedSegment>) {
+            if (segments.isEmpty()) return
+            val wasEmpty: Boolean
             synchronized(txLock) {
-                val diff = seqDiff(serverSeq, clientAckedSeq)
-                val inFlight = if (diff > 0) diff.toLong() else 0L
-                return (effectiveSendWindow() - inFlight).coerceAtLeast(0L)
+                if (isClosed) {
+                    for (i in 0 until segments.size) {
+                        segments[i].releaseFromUnackedQueue()
+                    }
+                    return
+                }
+                wasEmpty = unackedSegments.isEmpty()
+                for (i in 0 until segments.size) {
+                    val seg = segments[i]
+                    unackedSegments.addLast(seg)
+                    serverSeq = (seg.seqStart + seg.payloadLen.toLong()) and 0xFFFFFFFFL
+                }
+            }
+            if (wasEmpty) {
+                sweeperWakeup.trySend(Unit)
             }
         }
 
-        fun recordSentSegment(
-            seqStart: Long,
-            payloadLen: Int,
-            packetBytes: ByteArray,
-            nowMs: Long = System.currentTimeMillis()
-        ) {
-            synchronized(txLock) {
-                unackedSegments.addLast(
-                    UnackedSegment(
-                        seqStart = seqStart,
-                        payloadLen = payloadLen,
-                        packetBytes = packetBytes,
-                        lastSentMs = nowMs
-                    )
-                )
-                serverSeq = (seqStart + payloadLen.toLong()) and 0xFFFFFFFFL
-            }
-        }
-
-        fun onClientAck(ackNum: Long, windowBytes: Long) {
-            var fastRetransmitPkt: ByteArray? = null
+        fun onClientAck(ackNum: Long, windowBytes: Long, isPureDupAckCandidate: Boolean = true) {
+            var fastRetransmitSeg: UnackedSegment? = null
             var shouldWakeWriter = false
+            var shouldRearmMuxRead = false
             synchronized(txLock) {
+                val prevWindow = clientWindowBytes
                 clientWindowBytes = windowBytes
                 val advance = seqDiff(ackNum, clientAckedSeq)
                 if (advance > 0 && advance <= MAX_IN_FLIGHT_BYTES * 2) {
@@ -884,42 +1030,63 @@ class TunPacketRelay(
                         val head = unackedSegments.peekFirst() ?: break
                         if (seqDiff(ackNum, head.seqEnd) >= 0) {
                             unackedSegments.removeFirst()
+                            head.releaseFromUnackedQueue()
                         } else {
                             break
                         }
                     }
                     shouldWakeWriter = true
-                } else if (advance == 0 && unackedSegments.isNotEmpty()) {
+                } else if (advance == 0 && isPureDupAckCandidate && windowBytes == prevWindow && unackedSegments.isNotEmpty()) {
+                    // RFC 5681: only pure empty ACKs with unchanged window count as duplicate ACKs
                     dupAckCount++
                     if (dupAckCount == 3) {
                         val oldest = unackedSegments.peekFirst()
                         if (oldest != null) {
                             oldest.lastSentMs = System.currentTimeMillis()
-                            fastRetransmitPkt = oldest.packetBytes
+                            if (oldest.retainForEgress()) {
+                                fastRetransmitSeg = oldest
+                            }
                         }
                     }
                 }
-                if (windowBytes >= MIN_SEND_WINDOW_BYTES) {
+                if (windowBytes > prevWindow || windowBytes >= effectiveMss) {
                     shouldWakeWriter = true
+                }
+                if (downloadPausedForWindow && availableSendWindowLocked() > 0L) {
+                    downloadPausedForWindow = false
+                    shouldRearmMuxRead = true
                 }
                 if (shouldWakeWriter && !windowSignal.isCompleted) {
                     windowSignal.complete(Unit)
                 }
             }
-            fastRetransmitPkt?.let { writeTunPacket(it) }
+            fastRetransmitSeg?.let { writeUnackedSegment(it) }
+            if (shouldRearmMuxRead) {
+                scheduleMuxRearmRead(this)
+            }
         }
 
-        fun prepareWindowWaiter(): CompletableDeferred<Unit> {
+        /**
+         * Atomically checks available send window and prepares a signal [CompletableDeferred] under [txLock]
+         * if waiting is required, eliminating lost-wakeup stalls between window check and await.
+         */
+        fun prepareWindowWaiterIfNeeded(minRequiredBytes: Long): Pair<Long, CompletableDeferred<Unit>?> {
             synchronized(txLock) {
+                val avail = availableSendWindowLocked()
+                val diff = seqDiff(serverSeq, clientAckedSeq)
+                val inFlight = if (diff > 0) diff.toLong() else 0L
+                if (avail >= minRequiredBytes || (inFlight == 0L && avail > 0L)) {
+                    return avail to null
+                }
                 if (windowSignal.isCompleted) {
                     windowSignal = CompletableDeferred()
                 }
-                return windowSignal
+                return avail to windowSignal
             }
         }
 
         fun checkRetransmit(nowMs: Long): Boolean {
-            var retransmitPkt: ByteArray? = null
+            var retransmitSeg: UnackedSegment? = null
             var shouldAbort = false
             synchronized(txLock) {
                 val oldest = unackedSegments.peekFirst() ?: return true
@@ -930,7 +1097,9 @@ class TunPacketRelay(
                     } else {
                         oldest.retries++
                         oldest.lastSentMs = nowMs
-                        retransmitPkt = oldest.packetBytes
+                        if (oldest.retainForEgress()) {
+                            retransmitSeg = oldest
+                        }
                     }
                 }
             }
@@ -939,7 +1108,7 @@ class TunPacketRelay(
                 close(abortive = true)
                 return false
             }
-            retransmitPkt?.let { writeTunPacket(it) }
+            retransmitSeg?.let { writeUnackedSegment(it) }
             return true
         }
 
@@ -947,45 +1116,81 @@ class TunPacketRelay(
             if (!closedFlag.compareAndSet(false, true)) return
             uploadChannel.close()
             synchronized(txLock) {
-                unackedSegments.clear()
+                while (unackedSegments.isNotEmpty()) {
+                    unackedSegments.removeFirst().releaseFromUnackedQueue()
+                }
                 if (!windowSignal.isCompleted) {
                     windowSignal.complete(Unit)
                 }
             }
             synchronized(rxLock) {
                 outOfOrderSegments.clear()
+                nioUploadChunks.clear()
+                nioHeadOffset = 0
+                uploadWriteArmed = false
             }
             readerJob?.cancel()
             writerJob?.cancel()
+            runCatching { selectionKey?.cancel() }
+            selectionKey = null
+            val chanRef = channel
+            channel = null
             val sockRef = socket
             socket = null
-            if (abortive && sockRef != null) {
-                runCatching { sockRef.setSoLinger(true, 0) }
+            if (abortive) {
+                runCatching { chanRef?.socket()?.setSoLinger(true, 0) }
+                runCatching { sockRef?.setSoLinger(true, 0) }
             }
+            runCatching { chanRef?.close() }
             runCatching { sockRef?.close() }
             tcpSessions.remove(key, this)
+            if (muxRunning.get()) {
+                muxSelector?.wakeup()
+            }
         }
     }
 
     private val hostAddress: InetAddress by lazy { InetAddress.getByName(hostIp) }
-    private val writeLock = Any()
-    // Pre-allocated scratch buffers guarded by writeLock to eliminate per-packet allocations on control & DNS frames
-    private val controlTcpScratch = ByteArray(40)
-    private val controlIcmpScratch = ByteArray(96) // 20 IP + 8 ICMP + up to 60 orig IP + 8 UDP
-    private val controlDnsScratch = ByteArray(1500) // Covers standard DNS UDP replies up to 1472 bytes zero-alloc
+    private val tunEgressQueue = ArrayBlockingQueue<TunEgressItem>(2048)
+    private val egressRunning = AtomicBoolean(false)
+    @Volatile
+    private var egressThread: Thread? = null
+    private val muxRunning = AtomicBoolean(false)
+    @Volatile
+    private var muxSelector: Selector? = null
+    @Volatile
+    private var muxThread: Thread? = null
+    private val muxPendingConnect = ConcurrentLinkedQueue<TcpSession>()
+    private val muxPendingArmWrite = ConcurrentLinkedQueue<TcpSession>()
+    private val muxPendingRearmRead = ConcurrentLinkedQueue<TcpSession>()
     private val sweeperWakeup = Channel<Unit>(capacity = Channel.CONFLATED)
     private val tcpSessions = ConcurrentHashMap<Long, TcpSession>()
-    private val dnsCache = ConcurrentHashMap<String, CachedDnsReply>()
+    private val dnsCache = BoundedTtlCache<String, CachedDnsReply>(DNS_CACHE_MAX_ENTRIES) { it.expiresAtMs }
     private val dnsInFlight = AtomicInteger(0)
+    private val dnsSocketLock = Any()
+    private val dnsSendLock = Any()
+    @Volatile
+    private var persistentDnsSocket: DatagramSocket? = null
+    @Volatile
+    private var dnsReaderThread: Thread? = null
+    private val nextDnsWireId = AtomicInteger(1)
+    private val pendingDnsQueries = ConcurrentHashMap<Int, CompletableDeferred<ByteArray?>>()
     private val lastIcmpBurstWindowMs = AtomicLong(0L)
     private val icmpCountInWindow = AtomicInteger(0)
 
     @Volatile
-    private var tunOut: FileOutputStream? = null
+    private var tunOut: OutputStream? = null
 
     fun runLoop(scope: CoroutineScope, tunInput: FileInputStream, tunOutput: FileOutputStream) {
+        runLoopStreams(scope, tunInput, tunOutput)
+    }
+
+    internal fun runLoopStreams(scope: CoroutineScope, tunInput: InputStream, tunOutput: OutputStream) {
+        drainAndReleaseRemainingEgressQueue()
         tunOut = tunOutput
-        val sweeperJob = if (socksEnabled) {
+        startEgressWriter(tunOutput)
+        val muxStarted = if (socksEnabled) startTcpMultiplexer(scope) else false
+        val sweeperJob = if (socksEnabled && !muxStarted) {
             scope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
                 runRetransmitAndIdleSweeper()
             }
@@ -1039,32 +1244,134 @@ class TunPacketRelay(
 
     fun activeSessionCount(): Int = tcpSessions.size
 
-    fun dnsCacheSize(): Int = dnsCache.size
+    fun dnsCacheSize(): Int = dnsCache.size()
 
-    fun flushDnsCache(): Int {
-        val removed = dnsCache.size
-        dnsCache.clear()
-        return removed
-    }
+    fun flushDnsCache(): Int = dnsCache.clear()
 
     fun stopAllSessions() {
         tcpSessions.values.toList().forEach { it.close() }
         tcpSessions.clear()
+        muxPendingConnect.clear()
+        muxPendingArmWrite.clear()
+        muxPendingRearmRead.clear()
         dnsCache.clear()
+        closePersistentDnsSocket()
+        stopTcpMultiplexer()
+        stopEgressWriter()
         tunOut = null
+        sweeperWakeup.trySend(Unit)
+    }
+
+    private fun startEgressWriter(out: OutputStream) {
+        egressRunning.set(true)
+        val thread = Thread({
+            try {
+                while (egressRunning.get() || tunEgressQueue.isNotEmpty()) {
+                    val first = tunEgressQueue.take()
+                    if (first.length < 0) break
+                    writeAndReleaseEgressItem(out, first)
+                    while (true) {
+                        val next = tunEgressQueue.poll() ?: break
+                        if (next.length < 0) {
+                            return@Thread
+                        }
+                        writeAndReleaseEgressItem(out, next)
+                    }
+                }
+            } catch (_: InterruptedException) {
+                // Shutdown signal
+            } finally {
+                drainAndReleaseRemainingEgressQueue()
+            }
+        }, "RelayGate-TunEgress").apply {
+            isDaemon = true
+            start()
+        }
+        egressThread = thread
+    }
+
+    private fun stopEgressWriter() {
+        egressRunning.set(false)
+        val thread = egressThread
+        egressThread = null
+        if (thread != null) {
+            val sentinel = TunEgressItem(EMPTY_BYTES, -1)
+            if (!tunEgressQueue.offer(sentinel)) {
+                drainAndReleaseRemainingEgressQueue()
+                tunEgressQueue.offer(sentinel)
+            }
+            if (Thread.currentThread() !== thread) {
+                runCatching { thread.join(350L) }
+                if (thread.isAlive) {
+                    runCatching { thread.interrupt() }
+                }
+            }
+        }
+        drainAndReleaseRemainingEgressQueue()
+    }
+
+    private fun writeAndReleaseEgressItem(out: OutputStream, item: TunEgressItem) {
+        try {
+            if (item.length > 0 && tunOut != null) {
+                out.write(item.bytes, 0, item.length)
+            }
+        } catch (_: Exception) {
+            // TUN closed
+        } finally {
+            item.pooledLease?.close()
+            item.pooledSegment?.releaseEgressRef()
+        }
+    }
+
+    private fun drainAndReleaseRemainingEgressQueue() {
+        while (true) {
+            val leftover = tunEgressQueue.poll() ?: break
+            leftover.pooledLease?.close()
+            leftover.pooledSegment?.releaseEgressRef()
+        }
+    }
+
+    private fun enqueueTunEgress(item: TunEgressItem) {
+        if (!egressRunning.get() || tunOut == null) {
+            item.pooledLease?.close()
+            item.pooledSegment?.releaseEgressRef()
+            return
+        }
+        if (!tunEgressQueue.offer(item)) {
+            item.pooledLease?.close()
+            item.pooledSegment?.releaseEgressRef()
+        }
+    }
+
+    private fun scheduleMuxArmWrite(session: TcpSession) {
+        if (!muxRunning.get()) return
+        muxPendingArmWrite.offer(session)
+        muxSelector?.wakeup()
+    }
+
+    private fun scheduleMuxRearmRead(session: TcpSession) {
+        if (!muxRunning.get()) return
+        muxPendingRearmRead.offer(session)
+        muxSelector?.wakeup()
     }
 
     private suspend fun runRetransmitAndIdleSweeper() {
         while (tunOut != null) {
             val activeCount = tcpSessions.size
-            val sleepMs = computeSweeperDelayMs(activeCount)
             if (activeCount == 0) {
-                // Relax to 2s idle polling when no TCP tunnels exist, waking immediately if a SYN arrives
+                // Zero idle CPU wakeups when no TCP tunnels exist; wakes immediately on SYN or teardown
+                sweeperWakeup.receive()
+                continue
+            }
+            val anyUnacked = tcpSessions.values.any { !it.isClosed && it.hasUnackedSegments() }
+            val sleepMs = computeSweeperDelayMs(activeCount, hasUnackedSegments = anyUnacked)
+            if (!anyUnacked) {
+                // Keep-alive sockets with nothing unacked only check idle timeout every 2s unless data transmits
                 withTimeoutOrNull(sleepMs) { sweeperWakeup.receive() }
             } else {
                 delay(sleepMs)
             }
-            if (tcpSessions.isEmpty()) continue
+            if (tunOut == null || tcpSessions.isEmpty()) continue
             val now = System.currentTimeMillis()
             for (session in tcpSessions.values) {
                 if (session.isClosed) continue
@@ -1090,20 +1397,34 @@ class TunPacketRelay(
         val dstPort = if (ihl >= 20 && length >= ihl + 4) readU16(rawPacket, ihl + 2) else 0
         if (dstPort != 443 && icmpCountInWindow.incrementAndGet() > 120) return
 
-        val out = tunOut ?: return
-        synchronized(writeLock) {
-            val icmpLen = writeIpv4IcmpPortUnreachableInto(rawPacket, length, controlIcmpScratch)
-            if (icmpLen <= 0) return
-            runCatching { out.write(controlIcmpScratch, 0, icmpLen) }
+        if (!egressRunning.get() || tunOut == null) return
+        val lease = RelayBufferPool.borrowPacketBuffer()
+        val icmpLen = writeIpv4IcmpPortUnreachableInto(rawPacket, length, lease.array)
+        if (icmpLen <= 0) {
+            lease.close()
+            return
         }
+        enqueueTunEgress(TunEgressItem(lease.array, icmpLen, pooledLease = lease))
         onQuicRejected()
     }
 
     private fun writeTunPacket(packet: ByteArray) {
-        val out = tunOut ?: return
-        synchronized(writeLock) {
-            runCatching { out.write(packet) }
+        if (!egressRunning.get() || tunOut == null) return
+        enqueueTunEgress(TunEgressItem(packet, packet.size))
+    }
+
+    private fun writeUnackedSegment(segment: UnackedSegment) {
+        if (!egressRunning.get() || tunOut == null) {
+            segment.releaseEgressRef()
+            return
         }
+        enqueueTunEgress(
+            TunEgressItem(
+                bytes = segment.packetBytes,
+                length = segment.packetLength,
+                pooledSegment = segment
+            )
+        )
     }
 
     private fun writeTcpControlPacket(
@@ -1118,23 +1439,22 @@ class TunPacketRelay(
         flags: Int,
         windowSize: Int = 65535
     ) {
-        val out = tunOut ?: return
-        synchronized(writeLock) {
-            val len = writeIpv4TcpPacketInto(
-                out = controlTcpScratch,
-                srcIp = srcIp,
-                srcIpOffset = srcIpOffset,
-                dstIp = dstIp,
-                dstIpOffset = dstIpOffset,
-                srcPort = srcPort,
-                dstPort = dstPort,
-                seqNum = seqNum,
-                ackNum = ackNum,
-                flags = flags,
-                windowSize = windowSize
-            )
-            runCatching { out.write(controlTcpScratch, 0, len) }
-        }
+        if (!egressRunning.get() || tunOut == null) return
+        val lease = RelayBufferPool.borrowPacketBuffer()
+        val len = writeIpv4TcpPacketInto(
+            out = lease.array,
+            srcIp = srcIp,
+            srcIpOffset = srcIpOffset,
+            dstIp = dstIp,
+            dstIpOffset = dstIpOffset,
+            srcPort = srcPort,
+            dstPort = dstPort,
+            seqNum = seqNum,
+            ackNum = ackNum,
+            flags = flags,
+            windowSize = windowSize
+        )
+        enqueueTunEgress(TunEgressItem(lease.array, len, pooledLease = lease))
     }
 
     private fun writeUdpDnsReplyZeroAlloc(
@@ -1144,20 +1464,21 @@ class TunPacketRelay(
         overrideTxId0: Int = -1,
         overrideTxId1: Int = -1
     ) {
-        val out = tunOut ?: return
-        if (28 + dnsResponseLength <= controlDnsScratch.size) {
-            synchronized(writeLock) {
-                val pktLen = writeIpv4UdpReplyPacketInto(
-                    query = query,
-                    dnsResponsePayload = dnsResponsePayload,
-                    dnsResponseLength = dnsResponseLength,
-                    overrideTxId0 = overrideTxId0,
-                    overrideTxId1 = overrideTxId1,
-                    out = controlDnsScratch
-                )
-                if (pktLen > 0) {
-                    runCatching { out.write(controlDnsScratch, 0, pktLen) }
-                }
+        if (!egressRunning.get() || tunOut == null) return
+        if (28 + dnsResponseLength <= 4096) {
+            val lease = RelayBufferPool.borrowPacketBuffer()
+            val pktLen = writeIpv4UdpReplyPacketInto(
+                query = query,
+                dnsResponsePayload = dnsResponsePayload,
+                dnsResponseLength = dnsResponseLength,
+                overrideTxId0 = overrideTxId0,
+                overrideTxId1 = overrideTxId1,
+                out = lease.array
+            )
+            if (pktLen > 0) {
+                enqueueTunEgress(TunEgressItem(lease.array, pktLen, pooledLease = lease))
+            } else {
+                lease.close()
             }
             return
         }
@@ -1175,11 +1496,12 @@ class TunPacketRelay(
     }
 
     private fun handleDnsQuery(scope: CoroutineScope, query: TunUdpDnsPacket) {
+        if (query.dnsPayload.size < 2) return
         val parsed = DnsPacketParser.parseQuery(query.dnsPayload)
         val cacheKey = parsed?.let { "${it.domain.lowercase()}:${it.qType}" }
 
         if (cacheKey != null) {
-            val cached = dnsCache[cacheKey]
+            val cached = dnsCache.get(cacheKey)
             val now = System.currentTimeMillis()
             if (cached != null && cached.expiresAtMs > now && cached.wireResponse.size >= 2) {
                 writeUdpDnsReplyZeroAlloc(
@@ -1194,7 +1516,7 @@ class TunPacketRelay(
                 onDnsForwarded()
                 return
             } else if (cached != null) {
-                dnsCache.remove(cacheKey, cached)
+                dnsCache.removeIfSame(cacheKey, cached)
             }
         }
 
@@ -1209,72 +1531,139 @@ class TunPacketRelay(
         }
     }
 
-    private fun forwardDnsToHost(query: TunUdpDnsPacket, cacheKey: String?) {
-        RelayBufferPool.borrowPacketBuffer().use { pooled ->
-            val replyBuf = pooled.array
-            runCatching {
-                DatagramSocket().use { udp ->
-                    protectDatagram(udp)
-                    val outPkt = DatagramPacket(query.dnsPayload, query.dnsPayload.size, hostAddress, hostDnsPort)
-                    val inPkt = DatagramPacket(replyBuf, replyBuf.size)
-
-                    var received = false
-                    for (attempt in 0..1) {
-                        udp.soTimeout = if (attempt == 0) DNS_FIRST_TRY_TIMEOUT_MS else DNS_RETRY_TIMEOUT_MS
-                        udp.send(outPkt)
-                        if (attempt == 0) {
-                            onBytesTransferred(query.dnsPayload.size.toLong(), 0L)
-                        }
+    private fun getOrOpenPersistentDnsSocket(): DatagramSocket {
+        persistentDnsSocket?.takeIf { !it.isClosed }?.let { return it }
+        synchronized(dnsSocketLock) {
+            persistentDnsSocket?.takeIf { !it.isClosed }?.let { return it }
+            val sock = DatagramSocket()
+            protectDatagram(sock)
+            runCatching { sock.receiveBufferSize = 64 * 1024 }
+            runCatching { sock.sendBufferSize = 32 * 1024 }
+            persistentDnsSocket = sock
+            val reader = Thread({
+                RelayBufferPool.borrowPacketBuffer().use { pooled ->
+                    val recvBuf = pooled.array
+                    val inPkt = DatagramPacket(recvBuf, recvBuf.size)
+                    while (!sock.isClosed && persistentDnsSocket === sock) {
                         try {
-                            udp.receive(inPkt)
-                            received = true
-                            break
-                        } catch (_: SocketTimeoutException) {
-                            // Retry once quickly on dropped Wi-Fi UDP frame
+                            inPkt.length = recvBuf.size
+                            sock.receive(inPkt)
+                            val len = inPkt.length
+                            if (len >= 12) {
+                                val wireId = ((recvBuf[0].toInt() and 0xFF) shl 8) or (recvBuf[1].toInt() and 0xFF)
+                                val waiter = pendingDnsQueries[wireId]
+                                if (waiter != null && !waiter.isCompleted) {
+                                    waiter.complete(recvBuf.copyOf(len))
+                                }
+                            }
+                        } catch (_: Exception) {
+                            if (sock.isClosed || persistentDnsSocket !== sock) break
                         }
                     }
-                    val respLen = inPkt.length
-                    if (!received || respLen < 12) return@use
-
-                    // Cache valid NOERROR replies for 30s to eliminate repetitive lookup stalls
-                    val rcode = replyBuf[3].toInt() and 0x0F
-                    if (cacheKey != null && rcode == 0) {
-                        val payload = replyBuf.copyOf(respLen)
-                        val nowMs = System.currentTimeMillis()
-                        if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
-                            trimDnsCachePartially(nowMs)
-                        }
-                        dnsCache[cacheKey] = CachedDnsReply(
-                            wireResponse = payload,
-                            expiresAtMs = nowMs + DNS_CACHE_TTL_MS
-                        )
-                    }
-
-                    writeUdpDnsReplyZeroAlloc(
-                        query = query,
-                        dnsResponsePayload = replyBuf,
-                        dnsResponseLength = respLen
-                    )
-                    onBytesTransferred(0L, respLen.toLong())
-                    onDnsForwarded()
                 }
+            }, "RelayGate-DnsMux").apply {
+                isDaemon = true
+                start()
             }
+            dnsReaderThread = reader
+            return sock
         }
     }
 
-    private fun trimDnsCachePartially(nowMs: Long) {
-        val iter = dnsCache.entries.iterator()
+    private fun closePersistentDnsSocket(expected: DatagramSocket? = null) {
+        synchronized(dnsSocketLock) {
+            val current = persistentDnsSocket
+            if (expected != null && current !== expected) return
+            persistentDnsSocket = null
+            dnsReaderThread = null
+            runCatching { current?.close() }
+        }
+        val iter = pendingDnsQueries.entries.iterator()
         while (iter.hasNext()) {
-            if (iter.next().value.expiresAtMs <= nowMs) {
-                iter.remove()
+            val entry = iter.next()
+            if (!entry.value.isCompleted) {
+                entry.value.complete(null)
+            }
+            iter.remove()
+        }
+    }
+
+    private fun allocateDnsWireId(waiter: CompletableDeferred<ByteArray?>): Int {
+        repeat(64) {
+            val id = nextDnsWireId.getAndIncrement() and 0xFFFF
+            if (pendingDnsQueries.putIfAbsent(id, waiter) == null) {
+                return id
             }
         }
-        if (dnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
-            val evictCount = (DNS_CACHE_MAX_ENTRIES / 4).coerceAtLeast(1)
-            dnsCache.entries
-                .sortedBy { it.value.expiresAtMs }
-                .take(evictCount)
-                .forEach { dnsCache.remove(it.key, it.value) }
+        val fallback = (System.nanoTime().toInt() and 0xFFFF)
+        pendingDnsQueries[fallback] = waiter
+        return fallback
+    }
+
+    private suspend fun forwardDnsToHost(query: TunUdpDnsPacket, cacheKey: String?) {
+        if (query.dnsPayload.size < 2) return
+        val origTx0 = query.dnsPayload[0].toInt() and 0xFF
+        val origTx1 = query.dnsPayload[1].toInt() and 0xFF
+        val deferred = CompletableDeferred<ByteArray?>()
+        val wireId = allocateDnsWireId(deferred)
+        val wireQuery = query.dnsPayload.copyOf().apply {
+            this[0] = ((wireId ushr 8) and 0xFF).toByte()
+            this[1] = (wireId and 0xFF).toByte()
+        }
+        try {
+            var replyBytes: ByteArray? = null
+            for (attempt in 0..1) {
+                val sock = runCatching { getOrOpenPersistentDnsSocket() }.getOrNull() ?: break
+                val sentOk = runCatching {
+                    val outPkt = DatagramPacket(wireQuery, wireQuery.size, hostAddress, hostDnsPort)
+                    synchronized(dnsSendLock) {
+                        sock.send(outPkt)
+                    }
+                    true
+                }.getOrElse {
+                    closePersistentDnsSocket(sock)
+                    false
+                }
+                if (!sentOk) continue
+                if (attempt == 0) {
+                    onBytesTransferred(wireQuery.size.toLong(), 0L)
+                }
+                val timeoutMs = if (attempt == 0) DNS_FIRST_TRY_TIMEOUT_MS.toLong() else DNS_RETRY_TIMEOUT_MS.toLong()
+                replyBytes = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                if (replyBytes != null) break
+            }
+
+            if (replyBytes == null || replyBytes.size < 12) {
+                onHostConnectError?.invoke()
+                return
+            }
+
+            replyBytes[0] = origTx0.toByte()
+            replyBytes[1] = origTx1.toByte()
+
+            // Cache valid NOERROR replies for 30s in O(1) LRU cache
+            val rcode = replyBytes[3].toInt() and 0x0F
+            if (cacheKey != null && rcode == 0) {
+                dnsCache.put(
+                    cacheKey,
+                    CachedDnsReply(
+                        wireResponse = replyBytes,
+                        expiresAtMs = System.currentTimeMillis() + DNS_CACHE_TTL_MS
+                    )
+                )
+            }
+
+            writeUdpDnsReplyZeroAlloc(
+                query = query,
+                dnsResponsePayload = replyBytes,
+                dnsResponseLength = replyBytes.size,
+                overrideTxId0 = origTx0,
+                overrideTxId1 = origTx1
+            )
+            onBytesTransferred(0L, replyBytes.size.toLong())
+            onDnsForwarded()
+        } finally {
+            pendingDnsQueries.remove(wireId, deferred)
         }
     }
 
@@ -1366,11 +1755,18 @@ class TunPacketRelay(
                 peerMssOption = mssOption,
                 clientWindowScaleOption = windowScaleOption,
                 initialClientWindow = windowSize
-            )
+            ).apply {
+                useNioMux = muxRunning.get()
+            }
             tcpSessions[key] = session
             sweeperWakeup.trySend(Unit)
-            scope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
-                openSocks5TcpSession(scope, session)
+            if (session.useNioMux) {
+                muxPendingConnect.offer(session)
+                muxSelector?.wakeup()
+            } else {
+                scope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+                    openSocks5TcpSession(scope, session)
+                }
             }
             return
         }
@@ -1387,7 +1783,8 @@ class TunPacketRelay(
         // 1. Process incoming ACK + client receive window updates first (zero allocations)
         if (isAck) {
             val scaledWindow = (windowSize.toLong() and 0xFFFFL) shl session.clientWindowShift
-            session.onClientAck(ackNum, scaledWindow)
+            val isPureDupAckCandidate = (payloadLen == 0 && !isFin)
+            session.onClientAck(ackNum, scaledWindow, isPureDupAckCandidate)
             if (session.serverFinSent && session.clientHalfClosed &&
                 seqDiff(ackNum, session.serverSeq) >= 0
             ) {
@@ -1398,6 +1795,7 @@ class TunPacketRelay(
 
         // 2. Process incoming client payload strictly in sequence order (allocates only for new data)
         var shouldSendAck = false
+        var shouldWakeMuxWrite = false
         if (payloadLen > 0) {
             shouldSendAck = true
             synchronized(session.rxLock) {
@@ -1405,7 +1803,7 @@ class TunPacketRelay(
                 when {
                     diff == 0 -> {
                         val payload = packet.copyOfRange(payloadStart, totalIpLen)
-                        if (enqueueOrderedUpload(session, payload)) {
+                        if (enqueueOrderedUploadLocked(session, payload)) {
                             session.clientNextExpectedSeq =
                                 (session.clientNextExpectedSeq + payload.size.toLong()) and 0xFFFFFFFFL
                             drainOutOfOrderSegmentsLocked(session)
@@ -1415,7 +1813,7 @@ class TunPacketRelay(
                         val skip = -diff
                         if (skip < payloadLen) {
                             val freshTail = packet.copyOfRange(payloadStart + skip, totalIpLen)
-                            if (enqueueOrderedUpload(session, freshTail)) {
+                            if (enqueueOrderedUploadLocked(session, freshTail)) {
                                 session.clientNextExpectedSeq =
                                     (session.clientNextExpectedSeq + freshTail.size.toLong()) and 0xFFFFFFFFL
                                 drainOutOfOrderSegmentsLocked(session)
@@ -1430,6 +1828,12 @@ class TunPacketRelay(
                         }
                     }
                 }
+                if (session.useNioMux && !session.uploadWriteArmed &&
+                    (session.nioUploadChunks.isNotEmpty() || (session.clientHalfClosed && !session.upstreamOutputShutdown))
+                ) {
+                    session.uploadWriteArmed = true
+                    shouldWakeMuxWrite = true
+                }
             }
         }
 
@@ -1440,8 +1844,16 @@ class TunPacketRelay(
                 session.clientFinReceived = true
                 session.clientFinSeq = finSeq
                 maybeCompleteClientFinLocked(session)
+                if (session.useNioMux && !session.uploadWriteArmed && session.clientHalfClosed && !session.upstreamOutputShutdown) {
+                    session.uploadWriteArmed = true
+                    shouldWakeMuxWrite = true
+                }
             }
             shouldSendAck = true
+        }
+
+        if (shouldWakeMuxWrite) {
+            scheduleMuxArmWrite(session)
         }
 
         if (shouldSendAck && !session.isClosed) {
@@ -1461,7 +1873,15 @@ class TunPacketRelay(
         }
     }
 
-    private fun enqueueOrderedUpload(session: TcpSession, data: ByteArray): Boolean {
+    private fun enqueueOrderedUploadLocked(session: TcpSession, data: ByteArray): Boolean {
+        if (session.useNioMux) {
+            if (session.nioUploadChunks.size >= UPLOAD_QUEUE_CAPACITY_CHUNKS) {
+                return false
+            }
+            session.nioUploadChunks.addLast(data)
+            session.queuedUploadBytes.addAndGet(data.size)
+            return true
+        }
         val offered = session.uploadChannel.trySend(data).isSuccess
         if (offered) {
             session.queuedUploadBytes.addAndGet(data.size)
@@ -1477,7 +1897,7 @@ class TunPacketRelay(
             val diff = seqDiff(segSeq, session.clientNextExpectedSeq)
             when {
                 diff == 0 -> {
-                    if (!enqueueOrderedUpload(session, segData)) break
+                    if (!enqueueOrderedUploadLocked(session, segData)) break
                     session.outOfOrderSegments.pollFirstEntry()
                     session.clientNextExpectedSeq =
                         (session.clientNextExpectedSeq + segData.size.toLong()) and 0xFFFFFFFFL
@@ -1487,7 +1907,7 @@ class TunPacketRelay(
                     val skip = -diff
                     if (skip < segData.size) {
                         val tail = segData.copyOfRange(skip, segData.size)
-                        if (enqueueOrderedUpload(session, tail)) {
+                        if (enqueueOrderedUploadLocked(session, tail)) {
                             session.clientNextExpectedSeq =
                                 (session.clientNextExpectedSeq + tail.size.toLong()) and 0xFFFFFFFFL
                         }
@@ -1505,7 +1925,9 @@ class TunPacketRelay(
         ) {
             session.clientHalfClosed = true
             session.clientNextExpectedSeq = (session.clientNextExpectedSeq + 1L) and 0xFFFFFFFFL
-            session.uploadChannel.close()
+            if (!session.useNioMux) {
+                session.uploadChannel.close()
+            }
         }
     }
 
@@ -1535,6 +1957,597 @@ class TunPacketRelay(
         writeTunPacket(synAck)
     }
 
+    private fun startTcpMultiplexer(scope: CoroutineScope): Boolean {
+        val selector = runCatching { Selector.open() }.getOrNull() ?: return false
+        muxSelector = selector
+        muxRunning.set(true)
+        val thread = Thread({
+            runTcpMultiplexerLoop(scope, selector)
+        }, "RelayGate-TunMux").apply {
+            isDaemon = true
+            start()
+        }
+        muxThread = thread
+        return true
+    }
+
+    private fun stopTcpMultiplexer() {
+        muxRunning.set(false)
+        val selector = muxSelector
+        muxSelector = null
+        val thread = muxThread
+        muxThread = null
+        selector?.wakeup()
+        if (thread != null && Thread.currentThread() !== thread) {
+            runCatching { thread.join(350L) }
+        }
+        runCatching { selector?.close() }
+    }
+
+    private fun runTcpMultiplexerLoop(scope: CoroutineScope, selector: Selector) {
+        val readDirectBuf = ByteBuffer.allocateDirect(64 * 1024)
+        val writeDirectBuf = ByteBuffer.allocateDirect(64 * 1024)
+        val burstSegments = ArrayList<UnackedSegment>(48)
+        var lastSweepMs = System.currentTimeMillis()
+
+        try {
+            while (muxRunning.get() && scope.isActive) {
+                drainMuxPendingConnects(scope, selector)
+                drainMuxPendingInterestUpdates()
+
+                val hasSessions = tcpSessions.isNotEmpty()
+                val timeoutMs = if (!hasSessions) {
+                    0L
+                } else {
+                    val anyUrgent = tcpSessions.values.any {
+                        !it.isClosed && (it.muxState != MuxState.ESTABLISHED || it.finSentNano != 0L || it.hasUnackedSegments())
+                    }
+                    if (anyUrgent) 100L else SWEEPER_IDLE_INTERVAL_MS
+                }
+
+                selector.select(timeoutMs)
+                if (!muxRunning.get()) break
+
+                drainMuxPendingConnects(scope, selector)
+                drainMuxPendingInterestUpdates()
+
+                val nowMs = System.currentTimeMillis()
+                val nowNano = System.nanoTime()
+                val iter = selector.selectedKeys().iterator()
+                while (iter.hasNext()) {
+                    val key = iter.next()
+                    iter.remove()
+                    val session = key.attachment() as? TcpSession ?: continue
+                    if (session.isClosed || !key.isValid) {
+                        runCatching { key.cancel() }
+                        continue
+                    }
+                    try {
+                        when (session.muxState) {
+                            MuxState.CONNECTING -> {
+                                if (key.isConnectable) {
+                                    handleMuxFinishConnect(session, key, nowMs)
+                                }
+                            }
+                            MuxState.SOCKS_WRITING -> {
+                                if (key.isWritable) {
+                                    handleMuxSocksWrite(session, key)
+                                }
+                            }
+                            MuxState.SOCKS_READING -> {
+                                if (key.isReadable) {
+                                    handleMuxSocksRead(session, key, nowMs)
+                                }
+                            }
+                            MuxState.ESTABLISHED -> {
+                                if (key.isValid && key.isWritable) {
+                                    handleMuxEstablishedWrite(session, key, writeDirectBuf, nowMs)
+                                }
+                                if (key.isValid && key.isReadable && !session.isClosed) {
+                                    handleMuxEstablishedRead(session, key, readDirectBuf, burstSegments, nowMs, nowNano)
+                                }
+                            }
+                            MuxState.FALLBACK_BLOCKING -> Unit
+                        }
+                    } catch (err: Exception) {
+                        handleMuxSessionError(session, err)
+                    }
+                }
+
+                if (hasSessions && nowMs - lastSweepMs >= 100L) {
+                    lastSweepMs = nowMs
+                    sweepMuxSessions(nowMs, nowNano)
+                }
+            }
+        } catch (_: Exception) {
+            // Selector closed on shutdown
+        } finally {
+            runCatching { selector.close() }
+        }
+    }
+
+    private fun drainMuxPendingConnects(scope: CoroutineScope, selector: Selector) {
+        while (true) {
+            val session = muxPendingConnect.poll() ?: break
+            if (session.isClosed) continue
+            try {
+                val ch = SocketChannel.open()
+                val sock = ch.socket()
+                if (!protectSocket(sock)) {
+                    runCatching { ch.close() }
+                    fallbackSessionToBlocking(scope, session)
+                    continue
+                }
+                if (session.isClosed) {
+                    runCatching { ch.close() }
+                    continue
+                }
+                ch.configureBlocking(false)
+                SocketRelayEngine.tuneSocket(sock, idleTimeoutMs = 5_000)
+                session.channel = ch
+                session.connectStartNano = System.nanoTime()
+
+                val handshakeBuf = ByteArray(13)
+                handshakeBuf[0] = 0x05
+                handshakeBuf[1] = 0x01
+                handshakeBuf[2] = 0x00
+                handshakeBuf[3] = 0x05
+                handshakeBuf[4] = 0x01 // CONNECT
+                handshakeBuf[5] = 0x00
+                handshakeBuf[6] = 0x01 // IPv4
+                System.arraycopy(session.remoteIp, 0, handshakeBuf, 7, 4)
+                handshakeBuf[11] = ((session.remotePort ushr 8) and 0xFF).toByte()
+                handshakeBuf[12] = (session.remotePort and 0xFF).toByte()
+                session.socksWriteBuf = ByteBuffer.wrap(handshakeBuf)
+                session.socksReplyBuf = ByteArray(32)
+                session.socksReplyRead = 0
+                session.socksBindExpectedTotal = -1
+
+                val connected = ch.connect(InetSocketAddress(hostAddress, hostSocksPort))
+                if (connected) {
+                    session.muxState = MuxState.SOCKS_WRITING
+                    val key = ch.register(selector, SelectionKey.OP_WRITE, session)
+                    session.selectionKey = key
+                    handleMuxSocksWrite(session, key)
+                } else {
+                    session.muxState = MuxState.CONNECTING
+                    session.selectionKey = ch.register(selector, SelectionKey.OP_CONNECT, session)
+                }
+            } catch (err: Exception) {
+                if (err is java.net.ConnectException ||
+                    err is java.net.NoRouteToHostException ||
+                    err is java.net.SocketTimeoutException
+                ) {
+                    handleMuxSessionError(session, err)
+                } else {
+                    fallbackSessionToBlocking(scope, session)
+                }
+            }
+        }
+    }
+
+    private fun fallbackSessionToBlocking(scope: CoroutineScope, session: TcpSession) {
+        if (session.isClosed) return
+        synchronized(session.rxLock) {
+            session.muxState = MuxState.FALLBACK_BLOCKING
+            session.useNioMux = false
+            while (session.nioUploadChunks.isNotEmpty()) {
+                val chunk = session.nioUploadChunks.removeFirst()
+                val slice = if (session.nioHeadOffset > 0 && session.nioHeadOffset < chunk.size) {
+                    chunk.copyOfRange(session.nioHeadOffset, chunk.size)
+                } else {
+                    chunk
+                }
+                session.nioHeadOffset = 0
+                session.uploadChannel.trySend(slice)
+            }
+            if (session.clientHalfClosed) {
+                session.uploadChannel.close()
+            }
+        }
+        scope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+            openSocks5TcpSession(scope, session)
+        }
+    }
+
+    private fun drainMuxPendingInterestUpdates() {
+        while (true) {
+            val session = muxPendingArmWrite.poll() ?: break
+            val key = session.selectionKey
+            if (!session.isClosed && key != null && key.isValid && session.muxState == MuxState.ESTABLISHED) {
+                key.interestOps(key.interestOps() or SelectionKey.OP_WRITE)
+            }
+        }
+        while (true) {
+            val session = muxPendingRearmRead.poll() ?: break
+            val key = session.selectionKey
+            if (!session.isClosed && key != null && key.isValid &&
+                session.muxState == MuxState.ESTABLISHED && !session.upstreamInputClosed
+            ) {
+                key.interestOps(key.interestOps() or SelectionKey.OP_READ)
+            }
+        }
+    }
+
+    private fun handleMuxFinishConnect(session: TcpSession, key: SelectionKey, nowMs: Long) {
+        val ch = session.channel ?: return
+        if (!ch.finishConnect()) return
+        session.lastActivityMs = nowMs
+        session.muxState = MuxState.SOCKS_WRITING
+        key.interestOps(SelectionKey.OP_WRITE)
+        handleMuxSocksWrite(session, key)
+    }
+
+    private fun handleMuxSocksWrite(session: TcpSession, key: SelectionKey) {
+        val ch = session.channel ?: return
+        val writeBuf = session.socksWriteBuf ?: return
+        ch.write(writeBuf)
+        if (!writeBuf.hasRemaining()) {
+            session.socksWriteBuf = null
+            session.muxState = MuxState.SOCKS_READING
+            key.interestOps(SelectionKey.OP_READ)
+        }
+    }
+
+    private fun handleMuxSocksRead(session: TcpSession, key: SelectionKey, nowMs: Long) {
+        val ch = session.channel ?: return
+        val replyBuf = session.socksReplyBuf ?: return
+        val readWrap = ByteBuffer.wrap(replyBuf, session.socksReplyRead, replyBuf.size - session.socksReplyRead)
+        val n = ch.read(readWrap)
+        if (n < 0) {
+            throw IllegalStateException("SOCKS5 handshake EOF")
+        }
+        if (n == 0) return
+        session.socksReplyRead += n
+        val total = session.socksReplyRead
+
+        if (total >= 2 && (replyBuf[0] != 0x05.toByte() || replyBuf[1] != 0x00.toByte())) {
+            throw IllegalStateException("SOCKS5 greeting rejected by Host")
+        }
+        if (total < 6) return
+        if (replyBuf[2] != 0x05.toByte() || replyBuf[3] != 0x00.toByte()) {
+            throw IllegalStateException("SOCKS5 connect failed")
+        }
+
+        if (session.socksBindExpectedTotal < 0) {
+            val atyp = replyBuf[5].toInt() and 0xFF
+            session.socksBindExpectedTotal = when (atyp) {
+                0x01 -> 6 + 4 + 2
+                0x03 -> {
+                    if (total < 7) return
+                    val dLen = replyBuf[6].toInt() and 0xFF
+                    6 + 1 + dLen + 2
+                }
+                0x04 -> 6 + 16 + 2
+                else -> 6 + 6
+            }
+            if (session.socksBindExpectedTotal > replyBuf.size) {
+                session.socksReplyBuf = replyBuf.copyOf(session.socksBindExpectedTotal)
+            }
+        }
+        val expected = session.socksBindExpectedTotal
+        if (expected < 0 || total < expected) return
+
+        // Handshake succeeded: transition directly into multiplexed zero-copy ESTABLISHED data plane
+        session.socksReplyBuf = null
+        session.lastActivityMs = nowMs
+        session.serverSeq = (session.initialServerSeq + 1L) and 0xFFFFFFFFL
+        session.clientAckedSeq = session.serverSeq
+        session.synAckSent = true
+        session.muxState = MuxState.ESTABLISHED
+        onTcpStreamOpened()
+        sendSynAckForSession(session)
+
+        val needWrite = synchronized(session.rxLock) {
+            val hasUpload = session.nioUploadChunks.isNotEmpty() ||
+                (session.clientHalfClosed && !session.upstreamOutputShutdown)
+            session.uploadWriteArmed = hasUpload
+            hasUpload
+        }
+        var ops = SelectionKey.OP_READ
+        if (needWrite) ops = ops or SelectionKey.OP_WRITE
+        key.interestOps(ops)
+
+        // If any leftover pipelined payload followed the SOCKS5 reply? RFC 1928 reply ends cleanly at `expected`.
+        // Still drain immediately if upload chunks arrived while handshaking.
+        if (needWrite) {
+            session.selectionKey?.let {
+                if (it.isValid) {
+                    // Ready on next selector write readiness
+                }
+            }
+        }
+    }
+
+    private fun handleMuxEstablishedWrite(
+        session: TcpSession,
+        key: SelectionKey,
+        writeDirectBuf: ByteBuffer,
+        nowMs: Long
+    ) {
+        val ch = session.channel ?: return
+        writeDirectBuf.clear()
+        var copiedTotal = 0
+        var shouldShutdownOut = false
+        synchronized(session.rxLock) {
+            if (session.nioUploadChunks.isNotEmpty()) {
+                var head = true
+                val iter = session.nioUploadChunks.iterator()
+                while (iter.hasNext() && writeDirectBuf.hasRemaining()) {
+                    val chunk = iter.next()
+                    val off = if (head) session.nioHeadOffset else 0
+                    head = false
+                    val avail = chunk.size - off
+                    if (avail <= 0) continue
+                    val toCopy = avail.coerceAtMost(writeDirectBuf.remaining())
+                    writeDirectBuf.put(chunk, off, toCopy)
+                    copiedTotal += toCopy
+                }
+            } else if (session.clientHalfClosed && !session.upstreamOutputShutdown) {
+                shouldShutdownOut = true
+            }
+        }
+
+        if (copiedTotal > 0) {
+            writeDirectBuf.flip()
+            val written = ch.write(writeDirectBuf)
+            if (written > 0) {
+                var needShutdownNow = false
+                val disarmWrite: Boolean
+                synchronized(session.rxLock) {
+                    var remToConsume = written
+                    while (remToConsume > 0 && session.nioUploadChunks.isNotEmpty()) {
+                        val first = session.nioUploadChunks.peekFirst() ?: break
+                        val availInFirst = first.size - session.nioHeadOffset
+                        if (remToConsume >= availInFirst) {
+                            remToConsume -= availInFirst
+                            session.nioUploadChunks.removeFirst()
+                            session.nioHeadOffset = 0
+                        } else {
+                            session.nioHeadOffset += remToConsume
+                            remToConsume = 0
+                        }
+                    }
+                    needShutdownNow = session.nioUploadChunks.isEmpty() &&
+                        session.clientHalfClosed &&
+                        !session.upstreamOutputShutdown
+                    disarmWrite = session.nioUploadChunks.isEmpty() && !needShutdownNow
+                    if (disarmWrite) {
+                        session.uploadWriteArmed = false
+                    }
+                }
+                val remaining = session.queuedUploadBytes.addAndGet(-written).coerceAtLeast(0)
+                session.lastActivityMs = nowMs
+                onBytesTransferred(written.toLong(), 0L)
+                if (session.advertisedZeroWindow && remaining < UPLOAD_QUEUE_SOFT_LIMIT_BYTES / 2) {
+                    sendWindowUpdateAck(session)
+                }
+                if (needShutdownNow) {
+                    runCatching { if (ch.isOpen) ch.shutdownOutput() }
+                    synchronized(session.rxLock) {
+                        session.upstreamOutputShutdown = true
+                        session.uploadWriteArmed = false
+                    }
+                    key.interestOps(key.interestOps() and SelectionKey.OP_WRITE.inv())
+                } else if (disarmWrite) {
+                    key.interestOps(key.interestOps() and SelectionKey.OP_WRITE.inv())
+                }
+            }
+            return
+        }
+
+        if (shouldShutdownOut) {
+            runCatching { if (ch.isOpen) ch.shutdownOutput() }
+            synchronized(session.rxLock) {
+                session.upstreamOutputShutdown = true
+                session.uploadWriteArmed = false
+            }
+            key.interestOps(key.interestOps() and SelectionKey.OP_WRITE.inv())
+        } else {
+            val disarm = synchronized(session.rxLock) {
+                if (session.nioUploadChunks.isEmpty() && !(session.clientHalfClosed && !session.upstreamOutputShutdown)) {
+                    session.uploadWriteArmed = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (disarm) {
+                key.interestOps(key.interestOps() and SelectionKey.OP_WRITE.inv())
+            }
+        }
+    }
+
+    private fun handleMuxEstablishedRead(
+        session: TcpSession,
+        key: SelectionKey,
+        readDirectBuf: ByteBuffer,
+        burstSegments: ArrayList<UnackedSegment>,
+        nowMs: Long,
+        nowNano: Long
+    ) {
+        val ch = session.channel ?: return
+        val availWindow = synchronized(session.txLock) {
+            val avail = session.availableSendWindowLocked()
+            if (avail <= 0L) {
+                session.downloadPausedForWindow = true
+            }
+            avail
+        }
+        if (availWindow <= 0L) {
+            key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
+            return
+        }
+
+        val readCap = if (session.totalDownBytes >= BULK_PROMOTION_THRESHOLD_BYTES) {
+            64 * 1024
+        } else {
+            16 * 1024
+        }
+        val maxReadBytes = availWindow.coerceAtMost(readCap.toLong()).toInt()
+        if (maxReadBytes <= 0) return
+
+        readDirectBuf.clear()
+        readDirectBuf.limit(maxReadBytes)
+        val n = ch.read(readDirectBuf)
+        if (n < 0) {
+            session.upstreamInputClosed = true
+            key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
+            sendServerFinForSession(session, nowMs, nowNano)
+            return
+        }
+        if (n == 0) return
+
+        readDirectBuf.flip()
+        session.lastActivityMs = nowMs
+        session.totalDownBytes += n.toLong()
+        onBytesTransferred(0L, n.toLong())
+
+        burstSegments.clear()
+        var segSeq = session.serverSeq
+        val rcvWin = session.advertisedReceiveWindow()
+        val clientAckSnapshot = session.clientNextExpectedSeq
+        var offset = 0
+        while (offset < n && !session.isClosed) {
+            val chunkLen = (n - offset).coerceAtMost(session.effectiveMss)
+            val isLastInRead = (offset + chunkLen) >= n
+            val lease = RelayBufferPool.borrowPacketBuffer()
+            val pktLen = writeIpv4TcpPacketFromByteBuffer(
+                out = lease.array,
+                srcIp = session.remoteIp,
+                dstIp = session.clientIp,
+                srcPort = session.remotePort,
+                dstPort = session.clientPort,
+                seqNum = segSeq,
+                ackNum = clientAckSnapshot,
+                flags = if (isLastInRead) (TCP_ACK or TCP_PSH) else TCP_ACK,
+                payloadBuf = readDirectBuf,
+                payloadOffset = offset,
+                payloadLength = chunkLen,
+                windowSize = rcvWin
+            )
+            burstSegments.add(
+                UnackedSegment(
+                    seqStart = segSeq,
+                    payloadLen = chunkLen,
+                    packetBytes = lease.array,
+                    lastSentMs = nowMs,
+                    packetLength = pktLen,
+                    pooledLease = lease
+                )
+            )
+            segSeq = (segSeq + chunkLen.toLong()) and 0xFFFFFFFFL
+            offset += chunkLen
+        }
+        if (burstSegments.isNotEmpty()) {
+            session.recordSentSegmentBatch(burstSegments)
+            for (i in 0 until burstSegments.size) {
+                val seg = burstSegments[i]
+                if (seg.retainForEgress()) {
+                    writeUnackedSegment(seg)
+                }
+            }
+            burstSegments.clear()
+        }
+
+        // If receive window got exhausted by this burst, proactively pause OP_READ under txLock
+        val windowRemaining = synchronized(session.txLock) {
+            val rem = session.availableSendWindowLocked()
+            if (rem <= 0L) {
+                session.downloadPausedForWindow = true
+            }
+            rem
+        }
+        if (windowRemaining <= 0L && key.isValid) {
+            key.interestOps(key.interestOps() and SelectionKey.OP_READ.inv())
+        }
+    }
+
+    private fun sendServerFinForSession(session: TcpSession, nowMs: Long, nowNano: Long) {
+        if (session.isClosed || session.serverFinSent) return
+        val finSeq = synchronized(session.txLock) {
+            if (session.isClosed || session.serverFinSent) return
+            val seq = session.serverSeq
+            session.serverFinSent = true
+            session.serverSeq = (seq + 1L) and 0xFFFFFFFFL
+            seq
+        }
+        val lease = RelayBufferPool.borrowPacketBuffer()
+        val finLen = writeIpv4TcpPacketInto(
+            out = lease.array,
+            srcIp = session.remoteIp,
+            dstIp = session.clientIp,
+            srcPort = session.remotePort,
+            dstPort = session.clientPort,
+            seqNum = finSeq,
+            ackNum = session.clientNextExpectedSeq,
+            flags = TCP_FIN or TCP_ACK,
+            windowSize = session.advertisedReceiveWindow()
+        )
+        val finSeg = UnackedSegment(
+            seqStart = finSeq,
+            payloadLen = 1,
+            packetBytes = lease.array,
+            lastSentMs = nowMs,
+            packetLength = finLen,
+            pooledLease = lease
+        )
+        synchronized(session.txLock) {
+            if (!session.isClosed) {
+                session.unackedSegments.addLast(finSeg)
+            } else {
+                finSeg.releaseFromUnackedQueue()
+                return
+            }
+        }
+        session.finSentNano = nowNano
+        if (finSeg.retainForEgress()) {
+            writeUnackedSegment(finSeg)
+        }
+    }
+
+    private fun handleMuxSessionError(session: TcpSession, err: Exception) {
+        if (!session.synAckSent &&
+            (err is java.net.ConnectException ||
+                err is java.net.NoRouteToHostException ||
+                err is java.net.SocketTimeoutException)
+        ) {
+            onHostConnectError?.invoke()
+        }
+        if (!session.isClosed) {
+            sendTcpResetForSession(session)
+        }
+        session.close(abortive = true)
+    }
+
+    private fun sweepMuxSessions(nowMs: Long, nowNano: Long) {
+        for (session in tcpSessions.values) {
+            if (session.isClosed) continue
+            if (session.muxState != MuxState.ESTABLISHED && session.muxState != MuxState.FALLBACK_BLOCKING) {
+                if (nowNano - session.connectStartNano >= 5_000_000_000L) {
+                    if (!session.synAckSent) {
+                        onHostConnectError?.invoke()
+                    }
+                    sendTcpResetForSession(session)
+                    session.close(abortive = true)
+                }
+                continue
+            }
+            if (nowMs - session.lastActivityMs > SESSION_IDLE_TIMEOUT_MS) {
+                sendTcpResetForSession(session)
+                session.close(abortive = true)
+                continue
+            }
+            if (session.serverFinSent && session.clientHalfClosed && session.finSentNano != 0L &&
+                (nowNano - session.finSentNano) >= 250_000_000L
+            ) {
+                session.close()
+                continue
+            }
+            session.checkRetransmit(nowMs)
+        }
+    }
+
     private fun openSocks5TcpSession(scope: CoroutineScope, session: TcpSession) {
         val sock = Socket()
         try {
@@ -1552,26 +2565,23 @@ class TunPacketRelay(
             val inp = sock.getInputStream()
             val handshakeBuf = ByteArray(32)
 
-            // RFC 1928 SOCKS5 No-Auth Greeting
+            // Pipeline RFC 1928 No-Auth Greeting (3 bytes) + CONNECT IPv4 (10 bytes) in one write to save 1 Wi-Fi RTT
             handshakeBuf[0] = 0x05
             handshakeBuf[1] = 0x01
             handshakeBuf[2] = 0x00
-            out.write(handshakeBuf, 0, 3)
+            handshakeBuf[3] = 0x05
+            handshakeBuf[4] = 0x01 // CONNECT
+            handshakeBuf[5] = 0x00
+            handshakeBuf[6] = 0x01 // IPv4
+            System.arraycopy(session.remoteIp, 0, handshakeBuf, 7, 4)
+            handshakeBuf[11] = ((session.remotePort ushr 8) and 0xFF).toByte()
+            handshakeBuf[12] = (session.remotePort and 0xFF).toByte()
+            out.write(handshakeBuf, 0, 13)
             out.flush()
+
             if (!readFully(inp, handshakeBuf, 2) || handshakeBuf[0] != 0x05.toByte() || handshakeBuf[1] != 0x00.toByte()) {
                 throw IllegalStateException("SOCKS5 greeting rejected by Host")
             }
-
-            // RFC 1928 CONNECT IPv4
-            handshakeBuf[0] = 0x05
-            handshakeBuf[1] = 0x01 // CONNECT
-            handshakeBuf[2] = 0x00
-            handshakeBuf[3] = 0x01 // IPv4
-            System.arraycopy(session.remoteIp, 0, handshakeBuf, 4, 4)
-            handshakeBuf[8] = ((session.remotePort ushr 8) and 0xFF).toByte()
-            handshakeBuf[9] = (session.remotePort and 0xFF).toByte()
-            out.write(handshakeBuf, 0, 10)
-            out.flush()
 
             if (!readFully(inp, handshakeBuf, 4) || handshakeBuf[1] != 0x00.toByte()) {
                 throw IllegalStateException("SOCKS5 connect failed")
@@ -1606,32 +2616,60 @@ class TunPacketRelay(
             // Complete client 3-way handshake with MSS + Window Scale advertised in SYN-ACK
             sendSynAckForSession(session)
 
-            // 1. Dedicated ordered upload writer coroutine on relay data pool (zero per-packet races!)
+            // 1. Dedicated ordered upload writer coroutine on relay data pool with coalesced batch writes
             session.writerJob = scope.launch(ProxyConcurrencyPools.relayDataDispatcher) {
+                val batchLease = RelayBufferPool.borrowBulkBuffer()
+                val batchBuf = batchLease.array
                 try {
-                    for (chunk in session.uploadChannel) {
-                        out.write(chunk)
-                        val remaining = session.queuedUploadBytes.addAndGet(-chunk.size).coerceAtLeast(0)
-                        // Coalesce flushes when more upload segments are already queued
-                        if (remaining == 0) {
-                            out.flush()
+                    for (firstChunk in session.uploadChannel) {
+                        if (firstChunk.size > batchBuf.size) {
+                            out.write(firstChunk)
+                            val remaining = session.queuedUploadBytes.addAndGet(-firstChunk.size).coerceAtLeast(0)
+                            session.lastActivityMs = System.currentTimeMillis()
+                            onBytesTransferred(firstChunk.size.toLong(), 0L)
+                            if (session.advertisedZeroWindow && remaining < UPLOAD_QUEUE_SOFT_LIMIT_BYTES / 2) {
+                                sendWindowUpdateAck(session)
+                            }
+                            continue
+                        }
+
+                        System.arraycopy(firstChunk, 0, batchBuf, 0, firstChunk.size)
+                        var totalLen = firstChunk.size
+                        while (totalLen < batchBuf.size) {
+                            val next = session.uploadChannel.tryReceive().getOrNull() ?: break
+                            if (totalLen + next.size <= batchBuf.size) {
+                                System.arraycopy(next, 0, batchBuf, totalLen, next.size)
+                                totalLen += next.size
+                            } else {
+                                out.write(batchBuf, 0, totalLen)
+                                val rem1 = session.queuedUploadBytes.addAndGet(-totalLen).coerceAtLeast(0)
+                                onBytesTransferred(totalLen.toLong(), 0L)
+                                if (session.advertisedZeroWindow && rem1 < UPLOAD_QUEUE_SOFT_LIMIT_BYTES / 2) {
+                                    sendWindowUpdateAck(session)
+                                }
+                                totalLen = 0
+                                if (next.size <= batchBuf.size) {
+                                    System.arraycopy(next, 0, batchBuf, 0, next.size)
+                                    totalLen = next.size
+                                } else {
+                                    out.write(next)
+                                    val rem2 = session.queuedUploadBytes.addAndGet(-next.size).coerceAtLeast(0)
+                                    onBytesTransferred(next.size.toLong(), 0L)
+                                    if (session.advertisedZeroWindow && rem2 < UPLOAD_QUEUE_SOFT_LIMIT_BYTES / 2) {
+                                        sendWindowUpdateAck(session)
+                                    }
+                                }
+                            }
+                        }
+                        if (totalLen > 0) {
+                            out.write(batchBuf, 0, totalLen)
+                            val remaining = session.queuedUploadBytes.addAndGet(-totalLen).coerceAtLeast(0)
+                            onBytesTransferred(totalLen.toLong(), 0L)
+                            if (session.advertisedZeroWindow && remaining < UPLOAD_QUEUE_SOFT_LIMIT_BYTES / 2) {
+                                sendWindowUpdateAck(session)
+                            }
                         }
                         session.lastActivityMs = System.currentTimeMillis()
-                        onBytesTransferred(chunk.size.toLong(), 0L)
-
-                        // Send window update if we had advertised zero window and buffer drained
-                        if (session.advertisedZeroWindow && remaining < UPLOAD_QUEUE_SOFT_LIMIT_BYTES / 2) {
-                            writeTcpControlPacket(
-                                srcIp = session.remoteIp,
-                                dstIp = session.clientIp,
-                                srcPort = session.remotePort,
-                                dstPort = session.clientPort,
-                                seqNum = session.serverSeq,
-                                ackNum = session.clientNextExpectedSeq,
-                                flags = TCP_ACK,
-                                windowSize = session.advertisedReceiveWindow()
-                            )
-                        }
                     }
                     // Client finished uploading cleanly -> half-close upstream output only!
                     runCatching { out.flush() }
@@ -1641,6 +2679,8 @@ class TunPacketRelay(
                         sendTcpResetForSession(session)
                         session.close()
                     }
+                } finally {
+                    batchLease.close()
                 }
             }
 
@@ -1648,6 +2688,7 @@ class TunPacketRelay(
             session.readerJob = scope.launch(ProxyConcurrencyPools.relayDataDispatcher) {
                 var activeLease = RelayBufferPool.borrowRelayBuffer()
                 var totalDownBytes = 0L
+                val burstSegments = ArrayList<UnackedSegment>(48)
                 try {
                     while (isActive && !session.isClosed && !sock.isClosed) {
                         // Promote to 64 KB bulk slab for sustained downloads to minimize syscalls
@@ -1670,43 +2711,64 @@ class TunPacketRelay(
                         }
                         if (n <= 0) break
 
-                        session.lastActivityMs = System.currentTimeMillis()
+                        val nowMs = System.currentTimeMillis()
+                        session.lastActivityMs = nowMs
                         totalDownBytes += n.toLong()
                         onBytesTransferred(0L, n.toLong())
 
                         var offset = 0
                         while (offset < n && !session.isClosed) {
-                            var availWindow = session.availableSendWindow()
-                            while (!session.isClosed && availWindow < minOf(n - offset, session.effectiveMss).toLong()) {
-                                val waiter = session.prepareWindowWaiter()
+                            val remaining = n - offset
+                            val minNeeded = minOf(remaining, session.effectiveMss).toLong()
+                            var availWindow = 0L
+                            while (!session.isClosed) {
+                                val (avail, waiter) = session.prepareWindowWaiterIfNeeded(minNeeded)
+                                availWindow = avail
+                                if (waiter == null) break
                                 withTimeoutOrNull(120L) { waiter.await() }
-                                availWindow = session.availableSendWindow()
                             }
                             if (session.isClosed) break
 
-                            val batchNowMs = System.currentTimeMillis()
-                            while (offset < n && !session.isClosed) {
-                                val chunkLen = (n - offset).coerceAtMost(session.effectiveMss)
-                                if (chunkLen.toLong() > availWindow) break
+                            burstSegments.clear()
+                            var segSeq = session.serverSeq
+                            val rcvWin = session.advertisedReceiveWindow()
+                            val clientAckSnapshot = session.clientNextExpectedSeq
+                            while (offset < n && !session.isClosed && availWindow > 0L) {
+                                val maxForWin = availWindow.coerceAtMost(session.effectiveMss.toLong()).toInt()
+                                val chunkLen = (n - offset).coerceAtMost(maxForWin)
+                                if (chunkLen <= 0) break
                                 val isLastInRead = (offset + chunkLen) >= n
-                                val segSeq = session.serverSeq
                                 val dataPkt = buildIpv4TcpPacket(
                                     srcIp = session.remoteIp,
                                     dstIp = session.clientIp,
                                     srcPort = session.remotePort,
                                     dstPort = session.clientPort,
                                     seqNum = segSeq,
-                                    ackNum = session.clientNextExpectedSeq,
+                                    ackNum = clientAckSnapshot,
                                     flags = if (isLastInRead) (TCP_ACK or TCP_PSH) else TCP_ACK,
                                     payload = readBuf,
                                     payloadOffset = offset,
                                     payloadLength = chunkLen,
-                                    windowSize = session.advertisedReceiveWindow()
+                                    windowSize = rcvWin
                                 )
-                                session.recordSentSegment(segSeq, chunkLen, dataPkt, batchNowMs)
-                                writeTunPacket(dataPkt)
+                                burstSegments.add(
+                                    UnackedSegment(
+                                        seqStart = segSeq,
+                                        payloadLen = chunkLen,
+                                        packetBytes = dataPkt,
+                                        lastSentMs = nowMs
+                                    )
+                                )
+                                segSeq = (segSeq + chunkLen.toLong()) and 0xFFFFFFFFL
                                 offset += chunkLen
                                 availWindow -= chunkLen.toLong()
+                            }
+                            if (burstSegments.isNotEmpty()) {
+                                session.recordSentSegmentBatch(burstSegments)
+                                for (i in 0 until burstSegments.size) {
+                                    writeTunPacket(burstSegments[i].packetBytes)
+                                }
+                                burstSegments.clear()
                             }
                         }
                     }
@@ -1731,8 +2793,10 @@ class TunPacketRelay(
                             flags = TCP_FIN or TCP_ACK,
                             windowSize = session.advertisedReceiveWindow()
                         )
+                        var finWasEmpty = false
                         synchronized(session.txLock) {
                             if (!session.isClosed) {
+                                finWasEmpty = session.unackedSegments.isEmpty()
                                 session.unackedSegments.addLast(
                                     UnackedSegment(
                                         seqStart = finSeq,
@@ -1743,6 +2807,9 @@ class TunPacketRelay(
                                 )
                             }
                         }
+                        if (finWasEmpty) {
+                            sweeperWakeup.trySend(Unit)
+                        }
                         writeTunPacket(fin)
                         if (session.clientHalfClosed) {
                             // Allow brief moment for final ACK, then close
@@ -1752,7 +2819,14 @@ class TunPacketRelay(
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            if (!session.synAckSent &&
+                (err is java.net.ConnectException ||
+                    err is java.net.NoRouteToHostException ||
+                    err is java.net.SocketTimeoutException)
+            ) {
+                onHostConnectError?.invoke()
+            }
             runCatching { sock.close() }
             if (!session.isClosed) {
                 sendTcpResetForSession(session)
@@ -1782,6 +2856,19 @@ class TunPacketRelay(
             seqNum = 0L,
             ackNum = (seqNum + 1L) and 0xFFFFFFFFL,
             flags = TCP_RST or TCP_ACK
+        )
+    }
+
+    private fun sendWindowUpdateAck(session: TcpSession) {
+        writeTcpControlPacket(
+            srcIp = session.remoteIp,
+            dstIp = session.clientIp,
+            srcPort = session.remotePort,
+            dstPort = session.clientPort,
+            seqNum = session.serverSeq,
+            ackNum = session.clientNextExpectedSeq,
+            flags = TCP_ACK,
+            windowSize = session.advertisedReceiveWindow()
         )
     }
 

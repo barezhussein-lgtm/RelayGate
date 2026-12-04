@@ -17,19 +17,21 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Optimized RFC 1928 / RFC 1929 SOCKS5 Proxy Server with SocketRelayEngine half-close streaming,
- * Force DoH fail-closed resolution, Privacy Shield filtering, and Client IP Access Control.
+ * Optimized RFC 1928 / RFC 1929 SOCKS5 Proxy Server with NioSocketReactor / SocketRelayEngine
+ * half-close streaming, Force DoH fail-closed resolution, Privacy Shield filtering, and Client IP Access Control.
  */
 class Socks5ProxyServer(
     private val dohResolver: DohResolver,
     private val configProvider: () -> GatewayConfig,
     private val isVpnAllowed: () -> Boolean,
     private val preferredLanIpProvider: () -> String = { "" },
-    private val outboundSocketFactory: () -> Socket = { Socket() },
-    private val bypassSocketFactory: () -> Pair<Socket, Boolean> = { Socket() to false },
+    private val outboundSocketFactory: () -> Socket = { SocketChannel.open().socket() },
+    private val bypassSocketFactory: () -> Pair<Socket, Boolean> = { SocketChannel.open().socket() to false },
     private val bypassDnsResolver: (String) -> List<InetAddress> = { host ->
         InetAddress.getAllByName(host).toList().sortedBy { if (it is Inet4Address) 0 else 1 }
     }
@@ -65,11 +67,13 @@ class Socks5ProxyServer(
     fun start(scope: CoroutineScope, bindAddress: String, port: Int) {
         stop()
         val socket = try {
-            ServerSocket().apply {
-                reuseAddress = true
-                receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
-                bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 256)
-            }
+            ServerSocketChannel.open().apply {
+                socket().apply {
+                    reuseAddress = true
+                    receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
+                    bind(InetSocketAddress(InetAddress.getByName(bindAddress), port), 256)
+                }
+            }.socket()
         } catch (e: Exception) {
             stop()
             throw e
@@ -78,9 +82,14 @@ class Socks5ProxyServer(
         isRunning = true
 
         acceptJob = scope.launch(ProxyConcurrencyPools.acceptorDispatcher) {
+            val serverChannel = socket.channel
             while (isActive && !socket.isClosed) {
                 try {
-                    val client = socket.accept()
+                    val client = if (serverChannel != null) {
+                        serverChannel.accept()?.socket() ?: continue
+                    } else {
+                        socket.accept()
+                    }
                     val clientIp = client.inetAddress?.hostAddress ?: "unknown"
                     val cfg = configProvider()
                     val priority = cfg.priorityFor(clientIp)

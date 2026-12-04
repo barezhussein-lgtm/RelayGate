@@ -25,13 +25,27 @@ class HostBeaconBroadcaster(
     private val configProvider: () -> GatewayConfig,
     private val preferredLanIpProvider: () -> String,
     private val isVpnActiveProvider: () -> Boolean,
-    private val bridgeRunningProvider: () -> Triple<Boolean, Boolean, Boolean> = { Triple(true, true, true) }
+    private val bridgeRunningProvider: () -> Triple<Boolean, Boolean, Boolean> = { Triple(true, true, true) },
+    private val isScreenInteractiveProvider: () -> Boolean = { true }
 ) {
     companion object {
         const val BEACON_PORT = 45389
         const val PROBE_MAGIC = "RELAYGATE_DISCOVER_V1"
-        private const val BEACON_INTERVAL_MS = 4_000L
+        internal const val BEACON_BURST_INTERVAL_MS = 4_000L
+        internal const val BEACON_STEADY_INTERACTIVE_MS = 12_000L
+        internal const val BEACON_STEADY_SCREEN_OFF_MS = 20_000L
+        private const val BEACON_BURST_PULSES = 6
+        private const val BROADCAST_ADDR_CACHE_TTL_MS = 30_000L
         private const val MAX_PACKET_BYTES = 512
+
+        internal fun computePulseIntervalMs(
+            pulseIndex: Int,
+            isScreenInteractive: Boolean = true
+        ): Long = when {
+            pulseIndex < BEACON_BURST_PULSES -> BEACON_BURST_INTERVAL_MS
+            isScreenInteractive -> BEACON_STEADY_INTERACTIVE_MS
+            else -> BEACON_STEADY_SCREEN_OFF_MS
+        }
 
         fun buildBeaconPayload(
             hostIp: String,
@@ -45,6 +59,14 @@ class HostBeaconBroadcaster(
             val safeDoh = ProxySecurityGuard.escapeJsonString(config.effectiveDohDisplayName())
             return """{"service":"RelayGate","v":1,"ip":"$safeIp","http":${config.httpPort},"socks":${config.socksPort},"dns":${config.dnsPort},"vpn":$vpnActive,"httpUp":$httpRunning,"socksUp":$socksRunning,"dnsUp":$dnsRunning,"auth":${config.authEnabled},"doh":"$safeDoh"}"""
         }
+
+        fun buildGoodbyePayload(
+            hostIp: String,
+            config: GatewayConfig
+        ): String {
+            val safeIp = ProxySecurityGuard.escapeJsonString(hostIp)
+            return """{"service":"RelayGate","v":1,"ip":"$safeIp","http":${config.httpPort},"socks":${config.socksPort},"dns":${config.dnsPort},"status":"stopped"}"""
+        }
     }
 
     private var listenerSocket: DatagramSocket? = null
@@ -55,6 +77,12 @@ class HostBeaconBroadcaster(
     private var cachedPayloadJson: String = ""
     @Volatile
     private var cachedPayloadBytes: ByteArray = ByteArray(0)
+    @Volatile
+    private var cachedBroadcastTargets: Set<InetAddress> = emptySet()
+    @Volatile
+    private var cachedBroadcastLanIp: String = ""
+    @Volatile
+    private var cachedBroadcastAtMs: Long = 0L
 
     @Volatile
     var isRunning: Boolean = false
@@ -97,11 +125,35 @@ class HostBeaconBroadcaster(
             }
         }
 
-        // 2. Periodic broadcast pulse onto Wi-Fi Direct / Hotspot / LAN broadcast addresses
+        // 2. Adaptive periodic broadcast pulse (responder above still answers probes instantaneously)
         pulseJob = scope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+            var pulseIndex = 0
             while (isActive && !socket.isClosed) {
                 broadcastPulse(socket)
-                delay(BEACON_INTERVAL_MS)
+                val waitMs = computePulseIntervalMs(
+                    pulseIndex = pulseIndex,
+                    isScreenInteractive = isScreenInteractiveProvider()
+                )
+                pulseIndex++
+                delay(waitMs)
+            }
+        }
+    }
+
+    fun broadcastGoodbye() {
+        val sock = listenerSocket ?: return
+        if (sock.isClosed) return
+        val cfg = configProvider()
+        val ip = preferredLanIpProvider()
+        val bytes = buildGoodbyePayload(ip, cfg).toByteArray(Charsets.UTF_8)
+        val targets = resolveCachedBroadcastAddresses()
+        val pkt = DatagramPacket(bytes, bytes.size).apply { port = BEACON_PORT }
+        repeat(2) {
+            for (addr in targets) {
+                runCatching {
+                    pkt.address = addr
+                    sock.send(pkt)
+                }
             }
         }
     }
@@ -140,7 +192,7 @@ class HostBeaconBroadcaster(
 
     private fun broadcastPulse(socket: DatagramSocket) {
         val bytes = currentPayloadBytes()
-        val targets = collectBroadcastAddresses()
+        val targets = resolveCachedBroadcastAddresses()
         val pkt = DatagramPacket(bytes, bytes.size)
         pkt.port = BEACON_PORT
         for (addr in targets) {
@@ -151,7 +203,24 @@ class HostBeaconBroadcaster(
         }
     }
 
-    private fun collectBroadcastAddresses(): Set<InetAddress> {
+    private fun resolveCachedBroadcastAddresses(): Set<InetAddress> {
+        val now = System.currentTimeMillis()
+        val currentLanIp = preferredLanIpProvider()
+        val existing = cachedBroadcastTargets
+        if (existing.isNotEmpty() &&
+            currentLanIp == cachedBroadcastLanIp &&
+            (now - cachedBroadcastAtMs) < BROADCAST_ADDR_CACHE_TTL_MS
+        ) {
+            return existing
+        }
+        val fresh = collectBroadcastAddresses(currentLanIp)
+        cachedBroadcastTargets = fresh
+        cachedBroadcastLanIp = currentLanIp
+        cachedBroadcastAtMs = now
+        return fresh
+    }
+
+    private fun collectBroadcastAddresses(preferredLanIp: String): Set<InetAddress> {
         val targets = linkedSetOf<InetAddress>()
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
@@ -172,8 +241,7 @@ class HostBeaconBroadcaster(
         }
         // Always include Wi-Fi Direct subnet broadcast if active and global LAN broadcast fallback
         runCatching {
-            val preferred = preferredLanIpProvider()
-            if (preferred.startsWith("192.168.49.")) {
+            if (preferredLanIp.startsWith("192.168.49.")) {
                 targets.add(InetAddress.getByName("192.168.49.255"))
             }
             targets.add(InetAddress.getByName("255.255.255.255"))

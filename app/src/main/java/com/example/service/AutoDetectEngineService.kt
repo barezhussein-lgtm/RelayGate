@@ -12,6 +12,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Binder
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.example.data.GatewayPreferencesRepository
 import com.example.model.AutoDetectEngineStatus
@@ -21,6 +22,7 @@ import com.example.model.GatewayStatus
 import com.example.model.WifiHotspotApState
 import com.example.network.AutoDetectInterfaceScanner
 import com.example.network.GatewayTelemetryStore
+import com.example.network.PowerModeCoordinator
 import com.example.network.WifiDirectHotspotManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -70,8 +72,8 @@ class AutoDetectEngineService : Service() {
         const val EXTRA_ACTIVE_TETHER = "tetherArray"
         const val EXTRA_ACTIVE_LOCAL_ONLY = "android.net.extra.ACTIVE_LOCAL_ONLY"
 
-        private const val PERIODIC_SWEEP_ACTIVE_MS = 30_000L
-        private const val PERIODIC_SWEEP_IDLE_MS = 90_000L
+        private const val PERIODIC_SWEEP_ACTIVE_MS = 120_000L
+        private const val PERIODIC_SWEEP_IDLE_MS = 300_000L
         private const val EVENT_COALESCE_WINDOW_MS = 120L
         private const val OS_SNAPSHOT_REUSE_TTL_MS = 2_000L
 
@@ -140,6 +142,7 @@ class AutoDetectEngineService : Service() {
     private val liveNetworkCache = ConcurrentHashMap<Network, AutoDetectInterfaceScanner.CachedNetworkEntry>()
 
     private lateinit var connectivityManager: ConnectivityManager
+    private var powerManager: PowerManager? = null
     private lateinit var preferencesRepository: GatewayPreferencesRepository
 
     @Volatile
@@ -254,7 +257,9 @@ class AutoDetectEngineService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PowerModeCoordinator.init(applicationContext)
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         preferencesRepository = GatewayPreferencesRepository.getInstance(applicationContext)
     }
 
@@ -483,7 +488,24 @@ class AutoDetectEngineService : Service() {
                 val isBusy = GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING ||
                     snap.isTetheringActive ||
                     snap.isVpnActive
+                val screenOn = PowerModeCoordinator.state.value.screenInteractive &&
+                    runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+                if (!screenOn && !isBusy) {
+                    // NetworkCallback and tethering BroadcastReceiver already react immediately;
+                    // suspend timer completely until SCREEN_ON or workload activity wakeup.
+                    PowerModeCoordinator.awaitAnyWakeup()
+                    enqueueScan(
+                        reason = "power_wakeup_sweep",
+                        immediate = false,
+                        refreshOsInterfaces = true,
+                        forceEmitIfUnchanged = false
+                    )
+                    continue
+                }
                 delay(if (isBusy) PERIODIC_SWEEP_ACTIVE_MS else PERIODIC_SWEEP_IDLE_MS)
+                val stillScreenOn = PowerModeCoordinator.state.value.screenInteractive &&
+                    runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+                if (!stillScreenOn && !isBusy) continue
                 enqueueScan(
                     reason = "periodic_sweep",
                     immediate = true,

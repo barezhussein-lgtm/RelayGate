@@ -42,7 +42,7 @@ object SocketRelayEngine {
     private var cachedCustomDomainsSource: Set<String>? = null
 
     @Volatile
-    private var cachedCustomDomainsSet: Set<String> = emptySet()
+    private var cachedCustomDomainsTrie: DomainValueTrie<Unit>? = null
 
     // Built-in lightweight ad/telemetry/tracker suffix list when Ad & Tracker Shield is toggled ON
     private val defaultBlockedSuffixes = setOf(
@@ -82,9 +82,15 @@ object SocketRelayEngine {
         "an.facebook.com"
     )
 
+    private val defaultBlockedTrie: DomainValueTrie<Unit> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        DomainValueTrie.fromSuffixSet(defaultBlockedSuffixes)
+    }
+
     fun configureProfile(profile: ThroughputProfile) {
         activeProfile = profile
     }
+
+    fun isBulk64KbEnabled(): Boolean = activeProfile.enableBulk64KbSlabs
 
     fun currentSocketBufferBytes(): Int = activeProfile.socketBufferBytes
 
@@ -106,42 +112,26 @@ object SocketRelayEngine {
      * Checks whether a target domain/host should be blocked by the Privacy Shield or user custom blocklist.
      */
     fun isDomainBlocked(host: String, config: GatewayConfig): Boolean {
-        val clean = host.trim().lowercase().trimEnd('.')
-        if (clean.isEmpty()) return false
+        if (host.isBlank()) return false
 
-        val customRules = getNormalizedCustomBlocklist(config.customBlockedDomains)
-        if (customRules.isNotEmpty() && matchesDomainOrSuffix(clean, customRules)) {
+        val customTrie = getCustomBlocklistTrie(config.customBlockedDomains)
+        if (customTrie != null && customTrie.match(host) != null) {
             return true
         }
 
         if (!config.adTrackerShieldEnabled) return false
-        return matchesDomainOrSuffix(clean, defaultBlockedSuffixes)
+        return defaultBlockedTrie.match(host) != null
     }
 
-    private fun getNormalizedCustomBlocklist(rawRules: Set<String>): Set<String> {
-        if (rawRules.isEmpty()) return emptySet()
+    private fun getCustomBlocklistTrie(rawRules: Set<String>): DomainValueTrie<Unit>? {
+        if (rawRules.isEmpty()) return null
         if (cachedCustomDomainsSource === rawRules) {
-            return cachedCustomDomainsSet
+            return cachedCustomDomainsTrie
         }
-        val normalized = HashSet<String>(rawRules.size)
-        for (rule in rawRules) {
-            val clean = rule.trim().lowercase().trimEnd('.')
-            if (clean.isNotEmpty()) normalized.add(clean)
-        }
-        cachedCustomDomainsSet = normalized
+        val trie = DomainValueTrie.fromSuffixSet(rawRules)
+        cachedCustomDomainsTrie = trie
         cachedCustomDomainsSource = rawRules
-        return normalized
-    }
-
-    private fun matchesDomainOrSuffix(cleanHost: String, suffixes: Set<String>): Boolean {
-        if (cleanHost in suffixes) return true
-        var dotIndex = cleanHost.indexOf('.')
-        while (dotIndex > 0 && dotIndex < cleanHost.length - 1) {
-            val suffix = cleanHost.substring(dotIndex + 1)
-            if (suffix in suffixes) return true
-            dotIndex = cleanHost.indexOf('.', dotIndex + 1)
-        }
-        return false
+        return trie
     }
 
     /**
@@ -277,6 +267,20 @@ object SocketRelayEngine {
         closeClientOnRemoteEof: Boolean = false,
         initialClientBytes: ByteArray? = null
     ) = coroutineScope {
+        val clientChannel = clientSocket.channel
+        val remoteChannel = remoteSocket.channel
+        if (clientChannel != null && remoteChannel != null) {
+            NioSocketReactor.shared.spliceSuspended(
+                clientChannel = clientChannel,
+                remoteChannel = remoteChannel,
+                clientIp = clientIp,
+                recordTelemetry = recordTelemetry,
+                closeClientOnRemoteEof = closeClientOnRemoteEof,
+                initialClientBytes = initialClientBytes
+            )
+            return@coroutineScope
+        }
+
         // Balanced idle timeout prevents zombie sockets from accumulating RAM indefinitely
         runCatching { clientSocket.soTimeout = 120_000 }
         runCatching { remoteSocket.soTimeout = 120_000 }

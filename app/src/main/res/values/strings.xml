@@ -190,4 +190,42 @@
     <string name="refresh_rate_desc_arr">Adaptive Refresh Rate scales seamlessly up to 90–165 Hz on touch and saves battery while idle.</string>
     <string name="refresh_rate_desc_fixed">Requests a steady high-Hz display mode when supported by your screen panel.</string>
     <string name="cd_copied">Copied to clipboard</string>
+
+    <!-- Trusted Hotspot Background Scanner & Auto-Handshake -->
+    <string name="section_trusted_hotspot_handshake">Trusted Hotspot Auto-Handshake</string>
+    <string name="trusted_hotspot_toggle_desc">Continuously scans Wi-Fi networks in the background and automatically launches the RelayGate proxy handshake when a trusted hotspot is detected.</string>
+    <string name="notif_trusted_hotspot_channel_name">RelayGate Trusted Hotspot Monitor</string>
+    <string name="notif_trusted_hotspot_channel_desc">Monitors nearby Wi-Fi networks for trusted hotspots to auto-connect the RelayGate proxy tunnel.</string>
+    <string name="notif_trusted_hotspot_title">Trusted Hotspot Scanner Active</string>
+    <string name="cd_trusted_hotspot_toggle">Toggle background trusted hotspot scanner and auto-handshake</string>
+    <string name="cd_trusted_hotspot_scan_now">Scan Wi-Fi networks now</string>
+    <string name="cd_trusted_hotspot_trust_current">Add currently connected Wi-Fi hotspot to trusted list</string>
+    <string name="cd_trusted_hotspot_remove_rule">Remove trusted hotspot rule</string>
+    <string name="action_grant_wifi_scan_permission">Grant Wi-Fi Scan</string>
+    <string name="action_approve_vpn_handshake">Approve VPN</string>
+    <string name="action_trust_current_wifi">Trust Current Wi-Fi</string>
+    <string name="action_add_trusted_hotspot">Add Hotspot</string>
+
+    <!-- Adaptive Power Posture & NIO Data Plane -->
+    <string name="power_posture_boost">BOOST</string>
+    <string name="power_posture_eco">ECO</string>
+    <string name="power_posture_deep">DEEP WAIT</string>
+    <string name="cd_power_posture_pill">Adaptive power posture indicator</string>
+    <string name="cd_nio_efficiency_pill">NIO selector multiplexer and buffer efficiency indicator</string>
+
+    <!-- Role-Aware Settings Hub & Client Navigation -->
+    <string name="nav_tunnel">Tunnel</string>
+    <string name="nav_settings">Settings</string>
+    <string name="settings_hub_title">Settings</string>
+    <string name="settings_search_placeholder">Search settings, MTU, DoH, QoS, ports…</string>
+    <string name="settings_quick_toggles_label">Quick Toggles</string>
+    <string name="settings_section_host_primary">Host Gateway</string>
+    <string name="settings_section_client_primary">Client Tunnel</string>
+    <string name="settings_section_shared">App &amp; Display</string>
+    <string name="settings_inactive_host_title">Host Gateway Settings (Inactive Role)</string>
+    <string name="settings_inactive_client_title">Client Mode Settings (Inactive Role)</string>
+    <string name="settings_inactive_subtitle">Tap to reveal and pre-configure the other mode</string>
+    <string name="cd_settings_back">Back to Settings Hub</string>
+    <string name="cd_settings_clear_search">Clear settings search</string>
+    <string name="action_configure_in_settings">Configure</string>
 </resources>

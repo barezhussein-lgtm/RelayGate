@@ -19,7 +19,7 @@ class DohProviderManagementUnitTest {
         assertTrue(presets.contains(DohProvider.GOOGLE))
         assertTrue(presets.contains(DohProvider.QUAD9))
         assertTrue(presets.contains(DohProvider.ADGUARD))
-        assertTrue(presets.contains(DohProvider.MULLVAD))
+        assertEquals(DohProvider.CLOUDFLARE, DohProvider.fromId("mullvad"))
 
         presets.forEach { provider ->
             assertNull(

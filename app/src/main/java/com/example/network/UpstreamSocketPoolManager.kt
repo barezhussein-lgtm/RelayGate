@@ -3,6 +3,7 @@ package com.example.network
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -128,6 +129,9 @@ class UpstreamSocketPoolManager(
     private var count = 0
 
     @Volatile
+    private var poolEmpty: Boolean = true
+
+    @Volatile
     private var maxTotalCap: Int = maxTotalConnections.coerceIn(MIN_TOTAL, MAX_TOTAL)
 
     @Volatile
@@ -146,8 +150,9 @@ class UpstreamSocketPoolManager(
     private val peakPooled = AtomicInteger(0)
 
     private var reaperJob: Job? = null
+    private val reaperWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
 
-    fun totalCount(): Int = synchronized(lock) { count }
+    fun totalCount(): Int = if (poolEmpty) 0 else synchronized(lock) { count }
 
     fun configure(
         maxTotalConnections: Int,
@@ -157,6 +162,13 @@ class UpstreamSocketPoolManager(
         val safeMaxTotal = maxTotalConnections.coerceIn(MIN_TOTAL, MAX_TOTAL)
         val safePerOrigin = maxPerOrigin.coerceIn(1, safeMaxTotal)
         val safeTtl = idleTtlMs.coerceIn(2_000L, 120_000L)
+        if (poolEmpty &&
+            safeMaxTotal == maxTotalCap &&
+            safePerOrigin == maxPerOriginCap &&
+            safeTtl == currentIdleTtlMs
+        ) {
+            return 0
+        }
         val now = nowProvider()
         val toClose = mutableListOf<Socket>()
 
@@ -182,6 +194,7 @@ class UpstreamSocketPoolManager(
 
             // Enforce tightened global cap via LRU origin eviction
             evictLruCapacityLocked(targetMax = maxTotalCap, toClose = toClose)
+            poolEmpty = (count == 0)
         }
 
         closeAllQuietly(toClose)
@@ -189,48 +202,65 @@ class UpstreamSocketPoolManager(
     }
 
     fun borrow(key: UpstreamPoolKey): PooledEntry? {
-        val now = nowProvider()
+        if (poolEmpty) {
+            misses.incrementAndGet()
+            return null
+        }
         val toClose = mutableListOf<Socket>()
-        var hit: PooledEntry? = null
-
-        synchronized(lock) {
-            val deque = origins[key] // accessOrder=true promotes key to MRU
-            while (deque != null && deque.isNotEmpty()) {
-                val candidate = deque.removeLast() // LIFO for freshest socket reuse
-                count = (count - 1).coerceAtLeast(0)
-                when {
-                    candidate.expiresAtMillis <= now -> {
-                        evictedExpired.incrementAndGet()
-                        toClose.add(candidate.socket)
-                    }
-                    candidate.remainingRequests != null && candidate.remainingRequests <= 0 -> {
-                        evictedStale.incrementAndGet()
-                        toClose.add(candidate.socket)
-                    }
-                    !isSocketHealthyForPool(candidate.socket) -> {
-                        evictedStale.incrementAndGet()
-                        toClose.add(candidate.socket)
-                    }
-                    else -> {
-                        hit = candidate
-                        break
+        while (true) {
+            val now = nowProvider()
+            var candidate: PooledEntry? = null
+            synchronized(lock) {
+                val deque = origins[key] // accessOrder=true promotes key to MRU
+                while (deque != null && deque.isNotEmpty()) {
+                    val popped = deque.removeLast() // LIFO for freshest socket reuse
+                    count = (count - 1).coerceAtLeast(0)
+                    when {
+                        popped.expiresAtMillis <= now -> {
+                            evictedExpired.incrementAndGet()
+                            toClose.add(popped.socket)
+                        }
+                        popped.remainingRequests != null && popped.remainingRequests <= 0 -> {
+                            evictedStale.incrementAndGet()
+                            toClose.add(popped.socket)
+                        }
+                        else -> {
+                            candidate = popped
+                            break
+                        }
                     }
                 }
+                if (deque != null && deque.isEmpty()) {
+                    origins.remove(key)
+                }
+                poolEmpty = (count == 0)
             }
-            if (deque != null && deque.isEmpty()) {
-                origins.remove(key)
-            }
-        }
 
-        closeAllQuietly(toClose)
-        val acquired = hit
-        if (acquired != null) {
+            if (toClose.isNotEmpty()) {
+                closeAllQuietly(toClose)
+                toClose.clear()
+            }
+
+            val acquired = candidate ?: run {
+                misses.incrementAndGet()
+                return null
+            }
+
+            val ch = acquired.socket.channel
+            val nioOk = if (ch != null) {
+                NioSocketReactor.shared.unwatchIdleChannelBlocking(ch)
+            } else {
+                true
+            }
+            if (!nioOk || !isSocketHealthyForPool(acquired.socket)) {
+                evictedStale.incrementAndGet()
+                closeAllQuietly(listOf(acquired.socket))
+                continue
+            }
+
             runCatching { acquired.socket.soTimeout = socketIdleSoTimeoutMs }
             hits.incrementAndGet()
             return acquired
-        } else {
-            misses.incrementAndGet()
-            return null
         }
     }
 
@@ -291,15 +321,47 @@ class UpstreamSocketPoolManager(
                 )
             )
             count++
+            poolEmpty = false
             peakPooled.updateAndGet { prev -> maxOf(prev, count) }
             releasedCount.incrementAndGet()
         }
 
         closeAllQuietly(toClose)
+        socket.channel?.let { ch ->
+            NioSocketReactor.shared.watchIdleChannel(ch) {
+                evictSocketOnRemoteClose(key, socket)
+            }
+        }
+        reaperWakeChannel.trySend(Unit)
         return true
     }
 
+    private fun evictSocketOnRemoteClose(key: UpstreamPoolKey, socket: Socket) {
+        var removed = false
+        synchronized(lock) {
+            val deque = origins[key] ?: return
+            val iter = deque.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().socket === socket) {
+                    iter.remove()
+                    count = (count - 1).coerceAtLeast(0)
+                    evictedStale.incrementAndGet()
+                    removed = true
+                    break
+                }
+            }
+            if (deque.isEmpty()) {
+                origins.remove(key)
+            }
+            poolEmpty = (count == 0)
+        }
+        if (removed) {
+            runCatching { socket.close() }
+        }
+    }
+
     fun invalidateRouteTagPrefix(prefix: String): Int {
+        if (poolEmpty) return 0
         val toClose = mutableListOf<Socket>()
         synchronized(lock) {
             val iter = origins.entries.iterator()
@@ -315,12 +377,14 @@ class UpstreamSocketPoolManager(
                     iter.remove()
                 }
             }
+            poolEmpty = (count == 0)
         }
         closeAllQuietly(toClose)
         return toClose.size
     }
 
     fun invalidateAllOnNetworkChange(): Int {
+        if (poolEmpty) return 0
         val toClose = mutableListOf<Socket>()
         synchronized(lock) {
             origins.values.forEach { q ->
@@ -331,12 +395,14 @@ class UpstreamSocketPoolManager(
             }
             origins.clear()
             count = 0
+            poolEmpty = true
         }
         closeAllQuietly(toClose)
         return toClose.size
     }
 
     fun trim(aggressive: Boolean): Int {
+        if (poolEmpty) return 0
         val now = nowProvider()
         val toClose = mutableListOf<Socket>()
         synchronized(lock) {
@@ -352,6 +418,7 @@ class UpstreamSocketPoolManager(
             } else {
                 pruneExpiredAndStaleLocked(now, toClose)
             }
+            poolEmpty = (count == 0)
         }
         closeAllQuietly(toClose)
         return toClose.size
@@ -363,6 +430,10 @@ class UpstreamSocketPoolManager(
         if (reaperJob?.isActive == true) return
         reaperJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
+                if (totalCount() == 0) {
+                    reaperWakeChannel.receive()
+                    continue
+                }
                 delay(reaperIntervalMs)
                 if (totalCount() > 0) {
                     trim(aggressive = false)
@@ -450,11 +521,17 @@ class UpstreamSocketPoolManager(
         if (socket.isClosed || !socket.isConnected || socket.isInputShutdown || socket.isOutputShutdown) {
             return false
         }
+        val ch = socket.channel
+        if (ch != null && !ch.isBlocking) {
+            // Parked non-blocking SocketChannel is actively monitored by NioSocketReactor for FIN/dirty bytes
+            return ch.isOpen
+        }
         return runCatching { socket.getInputStream().available() == 0 }.getOrDefault(false)
     }
 
     private fun closeAllQuietly(sockets: List<Socket>) {
         for (sock in sockets) {
+            sock.channel?.let { NioSocketReactor.shared.dropIdleWatchQuietly(it) }
             runCatching { sock.close() }
         }
     }

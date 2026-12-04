@@ -20,6 +20,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 
@@ -33,9 +35,9 @@ class HttpHttpsProxyServer(
     private val configProvider: () -> GatewayConfig,
     private val preferredLanIpProvider: () -> String,
     private val isVpnAllowed: () -> Boolean,
-    private val outboundSocketFactory: () -> Socket = { Socket() },
+    private val outboundSocketFactory: () -> Socket = { SocketChannel.open().socket() },
     private val isVpnActiveProvider: () -> Boolean = { false },
-    private val bypassSocketFactory: () -> Pair<Socket, Boolean> = { Socket() to false },
+    private val bypassSocketFactory: () -> Pair<Socket, Boolean> = { SocketChannel.open().socket() to false },
     private val bypassDnsResolver: (String) -> List<InetAddress> = { host ->
         InetAddress.getAllByName(host).toList().sortedBy { if (it is Inet4Address) 0 else 1 }
     },
@@ -167,12 +169,14 @@ class HttpHttpsProxyServer(
         }
 
         val socket = try {
-            ServerSocket().apply {
-                // Disable SO_REUSEADDR when binding exclusively to 127.0.0.1 so collisions fail fast
-                reuseAddress = !bindInet.isLoopbackAddress
-                receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
-                bind(InetSocketAddress(bindInet, port), 256)
-            }
+            ServerSocketChannel.open().apply {
+                socket().apply {
+                    // Disable SO_REUSEADDR when binding exclusively to 127.0.0.1 so collisions fail fast
+                    reuseAddress = !bindInet.isLoopbackAddress
+                    receiveBufferSize = SocketRelayEngine.currentSocketBufferBytes()
+                    bind(InetSocketAddress(bindInet, port), 256)
+                }
+            }.socket()
         } catch (e: Exception) {
             stop()
             throw e
@@ -192,9 +196,14 @@ class HttpHttpsProxyServer(
         scope: CoroutineScope,
         socket: ServerSocket
     ): Job = scope.launch(ProxyConcurrencyPools.acceptorDispatcher) {
+        val serverChannel = socket.channel
         while (isActive && !socket.isClosed) {
             try {
-                val client = socket.accept()
+                val client = if (serverChannel != null) {
+                    serverChannel.accept()?.socket() ?: continue
+                } else {
+                    socket.accept()
+                }
                 val clientIp = client.inetAddress?.hostAddress ?: "unknown"
                 val cfg = configProvider()
                 val priority = cfg.priorityFor(clientIp)
@@ -1054,73 +1063,112 @@ class HttpHttpsProxyServer(
     }
 
     private suspend fun copyChunkedStream(
-        input: InputStream,
+        input: PrefetchedInputStream,
         output: OutputStream,
         clientIp: String,
         onBytes: (Long) -> Unit
     ) {
-        while (true) {
-            val sizeLine = readAsciiLine(input)
-                ?: throw EOFException("Unexpected EOF reading chunk size")
-            val chunkSize = sizeLine.substringBefore(';').trim().toLongOrNull(16)
-                ?: throw IOException("Malformed HTTP chunk size: $sizeLine")
-            val lineOut = "$sizeLine\r\n".toByteArray(Charsets.US_ASCII)
-            output.write(lineOut)
-            onBytes(lineOut.size.toLong())
+        RelayBufferPool.borrowHeaderBuffer().use { scratchLease ->
+            val scratch = scratchLease.array
+            while (true) {
+                val sizeLine = readAsciiLineBuffered(input, scratch)
+                    ?: throw EOFException("Unexpected EOF reading chunk size")
+                val semiIdx = sizeLine.indexOf(';')
+                val hexPart = (if (semiIdx >= 0) sizeLine.substring(0, semiIdx) else sizeLine).trim()
+                val chunkSize = hexPart.toLongOrNull(16)
+                    ?: throw IOException("Malformed HTTP chunk size: $sizeLine")
+                val lineOut = "$sizeLine\r\n".toByteArray(Charsets.US_ASCII)
+                output.write(lineOut)
+                onBytes(lineOut.size.toLong())
 
-            if (chunkSize == 0L) {
-                while (true) {
-                    val trailer = readAsciiLine(input)
-                        ?: throw EOFException("Unexpected EOF reading HTTP chunk trailers")
-                    if (trailer.isEmpty()) {
-                        output.write(CRLF_BYTES)
-                        onBytes(2L)
-                        output.flush()
-                        return
+                if (chunkSize == 0L) {
+                    while (true) {
+                        val trailer = readAsciiLineBuffered(input, scratch)
+                            ?: throw EOFException("Unexpected EOF reading HTTP chunk trailers")
+                        if (trailer.isEmpty()) {
+                            output.write(CRLF_BYTES)
+                            onBytes(2L)
+                            output.flush()
+                            return
+                        }
+                        val trailerBytes = "$trailer\r\n".toByteArray(Charsets.US_ASCII)
+                        output.write(trailerBytes)
+                        onBytes(trailerBytes.size.toLong())
                     }
-                    val trailerBytes = "$trailer\r\n".toByteArray(Charsets.US_ASCII)
-                    output.write(trailerBytes)
-                    onBytes(trailerBytes.size.toLong())
                 }
-            }
 
-            SocketRelayEngine.pumpExactBytes(input, output, chunkSize, clientIp, onBytes)
-            consumeCrlf(input)
-            output.write(CRLF_BYTES)
-            onBytes(2L)
+                SocketRelayEngine.pumpExactBytes(input, output, chunkSize, clientIp, onBytes)
+                consumeCrlfBuffered(input, scratch)
+                output.write(CRLF_BYTES)
+                onBytes(2L)
+            }
         }
     }
 
-    private fun readAsciiLine(input: InputStream, maxLength: Int = 8192): String? {
-        val baos = ByteArrayOutputStream(64)
-        var prevCr = false
+    private fun readAsciiLineBuffered(
+        input: PrefetchedInputStream,
+        scratch: ByteArray,
+        maxLength: Int = 8192
+    ): String? {
+        val cap = minOf(scratch.size, maxLength)
+        var filled = 0
         while (true) {
-            val b = input.read()
-            if (b < 0) {
-                return if (baos.size() == 0) null else baos.toString(Charsets.US_ASCII.name())
-            }
-            if (b == '\n'.code) {
-                val raw = baos.toByteArray()
-                val end = if (prevCr && raw.isNotEmpty()) raw.size - 1 else raw.size
-                return String(raw, 0, end, Charsets.US_ASCII)
-            }
-            prevCr = (b == '\r'.code)
-            baos.write(b)
-            if (baos.size() > maxLength) {
+            val avail = cap - filled
+            if (avail <= 0) {
                 throw IOException("HTTP chunk line exceeds $maxLength bytes")
             }
+            val n = input.read(scratch, filled, avail)
+            if (n < 0) {
+                if (filled == 0) return null
+                return String(scratch, 0, filled, Charsets.US_ASCII)
+            }
+            val prevFilled = filled
+            filled += n
+            var newlineIdx = -1
+            for (i in prevFilled until filled) {
+                if (scratch[i] == '\n'.code.toByte()) {
+                    newlineIdx = i
+                    break
+                }
+            }
+            if (newlineIdx >= 0) {
+                val remainderStart = newlineIdx + 1
+                if (remainderStart < filled) {
+                    input.unread(scratch, remainderStart, filled - remainderStart)
+                }
+                val lineEnd = if (newlineIdx > 0 && scratch[newlineIdx - 1] == '\r'.code.toByte()) {
+                    newlineIdx - 1
+                } else {
+                    newlineIdx
+                }
+                return String(scratch, 0, lineEnd, Charsets.US_ASCII)
+            }
         }
     }
 
-    private fun consumeCrlf(input: InputStream) {
-        val first = input.read()
-        if (first < 0) throw EOFException("Unexpected EOF after chunk body")
+    private fun consumeCrlfBuffered(input: PrefetchedInputStream, scratch: ByteArray) {
+        val n = input.read(scratch, 0, minOf(64, scratch.size))
+        if (n <= 0) throw EOFException("Unexpected EOF after chunk body")
+        val first = scratch[0].toInt() and 0xFF
         if (first == '\r'.code) {
-            val second = input.read()
-            if (second != '\n'.code) {
-                throw IOException("Expected LF after CR in HTTP chunked body")
+            if (n >= 2) {
+                if ((scratch[1].toInt() and 0xFF) != '\n'.code) {
+                    throw IOException("Expected LF after CR in HTTP chunked body")
+                }
+                if (n > 2) {
+                    input.unread(scratch, 2, n - 2)
+                }
+            } else {
+                val second = input.read()
+                if (second != '\n'.code) {
+                    throw IOException("Expected LF after CR in HTTP chunked body")
+                }
             }
-        } else if (first != '\n'.code) {
+        } else if (first == '\n'.code) {
+            if (n > 1) {
+                input.unread(scratch, 1, n - 1)
+            }
+        } else {
             throw IOException("Expected CRLF after HTTP chunk body")
         }
     }

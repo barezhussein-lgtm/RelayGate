@@ -93,7 +93,7 @@ class ObjectPool<T : Any>(
 }
 
 enum class BufferSizeClass(val byteSize: Int, val maxPooledCount: Int) {
-    PACKET_4KB(byteSize = 4 * 1024, maxPooledCount = 64),
+    PACKET_4KB(byteSize = 4 * 1024, maxPooledCount = 256),
     HEADER_8KB(byteSize = 8 * 1024, maxPooledCount = 64),
     RELAY_16KB(byteSize = 16 * 1024, maxPooledCount = 128),
     BULK_64KB(byteSize = 64 * 1024, maxPooledCount = 96)

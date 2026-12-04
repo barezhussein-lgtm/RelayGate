@@ -41,11 +41,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -53,11 +53,16 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.currentStateAsState
 import com.example.R
 import com.example.model.LocalProxyHealthState
 import com.example.model.ProxyHealthStatus
 import com.example.model.ProxyPingSample
 import com.example.network.LocalProxyHealthMonitor
+import com.example.network.PowerModeCoordinator
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RelayTheme
 import kotlinx.coroutines.delay
@@ -378,10 +383,15 @@ private fun HealthPulseIndicator(
     accent: Color,
     compact: Boolean = false
 ) {
-    val isAnimated = status == ProxyHealthStatus.HEALTHY ||
+    val isStatusAnimated = status == ProxyHealthStatus.HEALTHY ||
         status == ProxyHealthStatus.CHECKING ||
         status == ProxyHealthStatus.DEGRADED ||
         status == ProxyHealthStatus.UNREACHABLE
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val powerState by PowerModeCoordinator.state.collectAsStateWithLifecycle()
+    val isAnimated = isStatusAnimated &&
+        lifecycleState.isAtLeast(Lifecycle.State.STARTED) &&
+        powerState.screenInteractive
 
     val outerSize = if (compact) 14.dp else 20.dp
     val coreSize = if (compact) 7.dp else 10.dp
@@ -439,8 +449,12 @@ private fun HealthPulseHalo(
     Box(
         modifier = Modifier
             .size(coreSize)
-            .scale(pulseScale)
-            .background(accent.copy(alpha = pulseAlpha), CircleShape)
+            .graphicsLayer {
+                scaleX = pulseScale
+                scaleY = pulseScale
+                alpha = pulseAlpha
+            }
+            .background(accent, CircleShape)
     )
 }
 

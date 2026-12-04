@@ -38,3 +38,12 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 
+# Strip verbose/debug Android Log calls in release builds for lean DEX & zero log overhead
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int);
+    public static int v(...);
+    public static int d(...);
+    public static int i(...);
+}
+-optimizationpasses 2
+

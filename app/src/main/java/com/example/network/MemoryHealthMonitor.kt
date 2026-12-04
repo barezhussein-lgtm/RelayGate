@@ -36,20 +36,32 @@ object MemoryHealthMonitor : ComponentCallbacks2 {
     @Volatile
     private var auditRepoRef: AuditLogRepository? = null
 
+    @Volatile
+    private var auditRepoProvider: (() -> AuditLogRepository)? = null
+
     fun attachHooks(
-        auditRepository: AuditLogRepository?,
+        auditRepository: AuditLogRepository? = null,
+        auditRepositoryProvider: (() -> AuditLogRepository)? = null,
         onTrimDns: (aggressive: Boolean) -> Int,
         onTrimProxyPools: ((aggressive: Boolean) -> Int)? = null
     ) {
         auditRepoRef = auditRepository
+        auditRepoProvider = auditRepositoryProvider
         dnsTrimCallback = onTrimDns
         proxyPoolTrimCallback = onTrimProxyPools
     }
 
     fun detachHooks() {
         auditRepoRef = null
+        auditRepoProvider = null
         dnsTrimCallback = null
         proxyPoolTrimCallback = null
+    }
+
+    private fun resolveActiveAuditRepo(): AuditLogRepository? {
+        auditRepoRef?.let { return it }
+        if (!GatewayTelemetryStore.auditLoggingEnabled) return null
+        return auditRepoProvider?.invoke()?.also { auditRepoRef = it }
     }
 
     fun resetActiveSockets() {
@@ -81,12 +93,12 @@ object MemoryHealthMonitor : ComponentCallbacks2 {
      */
     fun trimMemoryNow(aggressive: Boolean = false): String {
         val targetPool = if (aggressive) 8 else 24
-        val freedBuffers = RelayBufferPool.trimTo(targetPool)
+        val freedBuffers = RelayBufferPool.trimTo(targetPool) + DirectBufferPool.trimTo(targetPool)
         val freedDns = runCatching { dnsTrimCallback?.invoke(aggressive) ?: 0 }.getOrDefault(0)
         val freedClients = GatewayTelemetryStore.trimMemory(aggressive = aggressive)
         val freedPooledSockets = runCatching { proxyPoolTrimCallback?.invoke(aggressive) ?: 0 }.getOrDefault(0)
         GatewayTelemetryStore.flushPendingAuditVolume()
-        auditRepoRef?.requestFlushAsync()
+        resolveActiveAuditRepo()?.requestFlushAsync()
         lastTrimMillis = System.currentTimeMillis()
         _state.value = buildSnapshot()
         return if (freedPooledSockets > 0) {
@@ -134,7 +146,7 @@ object MemoryHealthMonitor : ComponentCallbacks2 {
             backpressurePausedMs = bpStats.totalPausedMs,
             activeSockets = activeSocketsCount.get().coerceAtLeast(telemetrySnap.activeConnections),
             maxSockets = MAX_TOTAL_SOCKETS,
-            auditQueuePending = auditRepoRef?.pendingQueueSize() ?: 0,
+            auditQueuePending = resolveActiveAuditRepo()?.pendingQueueSize() ?: 0,
             auditQueueCap = AuditLogRepository.CHANNEL_CAPACITY,
             dnsCacheEntries = telemetrySnap.dnsCacheEntries,
             trackedClients = GatewayTelemetryStore.trackedClientCount(),

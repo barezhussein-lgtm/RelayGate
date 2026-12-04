@@ -26,6 +26,7 @@ import com.example.model.DomainRoutingRule
 import com.example.model.GatewayConfig
 import com.example.model.RefreshRateMode
 import com.example.model.ThemeMode
+import com.example.model.TrustedHotspotRule
 import com.example.network.ProxySecurityGuard
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -155,6 +156,9 @@ class GatewayPreferencesRepository(context: Context) {
         val IDLE_STANDBY_MINUTES = intPreferencesKey("idle_standby_minutes_v1")
         val HTTP_UPSTREAM_POOL_MAX_TOTAL = intPreferencesKey("http_upstream_pool_max_total_v1")
         val HTTP_UPSTREAM_POOL_IDLE_TTL_SEC = intPreferencesKey("http_upstream_pool_idle_ttl_sec_v1")
+        val TRUSTED_HOTSPOT_AUTO_HANDSHAKE_ENABLED = booleanPreferencesKey("trusted_hotspot_auto_handshake_enabled_v1")
+        val TRUST_RELAYGATE_DIRECT_HOTSPOTS = booleanPreferencesKey("trust_relaygate_direct_hotspots_v1")
+        val TRUSTED_HOTSPOTS = stringSetPreferencesKey("trusted_hotspots_v1")
     }
 
     private val safeDataFlow: Flow<Preferences> = context.gatewayDataStore.data.catch { err ->
@@ -215,7 +219,12 @@ class GatewayPreferencesRepository(context: Context) {
             prefs.remove(Keys.LEGACY_BLOCKED_CLIENT_IPS)
             prefs[Keys.AUTH_ENABLED] = updated.authEnabled
             prefs[Keys.AUTH_USERNAME] = updated.authUsername
-            prefs[Keys.AUTH_PASSWORD] = AuditCryptoEngine.encryptSecret(updated.authPassword)
+            val existingAuthCipher = prefs[Keys.AUTH_PASSWORD]
+            prefs[Keys.AUTH_PASSWORD] = if (updated.authPassword == current.authPassword && existingAuthCipher != null) {
+                existingAuthCipher
+            } else {
+                AuditCryptoEngine.encryptSecret(updated.authPassword)
+            }
             prefs[Keys.THEME_MODE] = updated.themeMode.id
             prefs[Keys.MATERIAL_YOU_ENABLED] = updated.materialYouEnabled
             prefs[Keys.AMOLED_DARK_WHEN_SYSTEM] = updated.amoledDarkWhenSystem
@@ -242,7 +251,13 @@ class GatewayPreferencesRepository(context: Context) {
             if (trimmedPass.isEmpty()) {
                 prefs.remove(Keys.WIFI_DIRECT_PASSPHRASE)
             } else {
-                prefs[Keys.WIFI_DIRECT_PASSPHRASE] = AuditCryptoEngine.encryptSecret(trimmedPass.take(63))
+                val normalizedPass = trimmedPass.take(63)
+                val existingWifiCipher = prefs[Keys.WIFI_DIRECT_PASSPHRASE]
+                prefs[Keys.WIFI_DIRECT_PASSPHRASE] = if (normalizedPass == current.wifiDirectPassphrase && existingWifiCipher != null) {
+                    existingWifiCipher
+                } else {
+                    AuditCryptoEngine.encryptSecret(normalizedPass)
+                }
             }
             prefs[Keys.BIND_OUTBOUND_TO_VPN] = updated.bindOutboundToVpn
             prefs[Keys.UPSTREAM_VPN_PROXY_ENABLED] = updated.upstreamVpnProxyEnabled
@@ -301,6 +316,11 @@ class GatewayPreferencesRepository(context: Context) {
             prefs[Keys.IDLE_STANDBY_MINUTES] = updated.idleStandbyMinutes.coerceAtLeast(0)
             prefs[Keys.HTTP_UPSTREAM_POOL_MAX_TOTAL] = updated.httpUpstreamPoolMaxTotal.coerceIn(4, 128)
             prefs[Keys.HTTP_UPSTREAM_POOL_IDLE_TTL_SEC] = updated.httpUpstreamPoolIdleTtlSec.coerceIn(2, 120)
+            prefs[Keys.TRUSTED_HOTSPOT_AUTO_HANDSHAKE_ENABLED] = updated.trustedHotspotAutoHandshakeEnabled
+            prefs[Keys.TRUST_RELAYGATE_DIRECT_HOTSPOTS] = updated.trustRelayGateDirectHotspots
+            prefs[Keys.TRUSTED_HOTSPOTS] = updated.trustedHotspots
+                .mapNotNull(::serializeTrustedHotspot)
+                .toSet()
             committed = mapPreferences(prefs)
         }
         return committed
@@ -417,7 +437,14 @@ class GatewayPreferencesRepository(context: Context) {
                 .takeIf { it != DohProvider.CUSTOM } ?: DohProvider.QUAD9,
             idleStandbyMinutes = (prefs[Keys.IDLE_STANDBY_MINUTES] ?: 0).coerceAtLeast(0),
             httpUpstreamPoolMaxTotal = (prefs[Keys.HTTP_UPSTREAM_POOL_MAX_TOTAL] ?: 24).coerceIn(4, 128),
-            httpUpstreamPoolIdleTtlSec = (prefs[Keys.HTTP_UPSTREAM_POOL_IDLE_TTL_SEC] ?: 20).coerceIn(2, 120)
+            httpUpstreamPoolIdleTtlSec = (prefs[Keys.HTTP_UPSTREAM_POOL_IDLE_TTL_SEC] ?: 20).coerceIn(2, 120),
+            trustedHotspotAutoHandshakeEnabled = prefs[Keys.TRUSTED_HOTSPOT_AUTO_HANDSHAKE_ENABLED] ?: false,
+            trustRelayGateDirectHotspots = prefs[Keys.TRUST_RELAYGATE_DIRECT_HOTSPOTS] ?: true,
+            trustedHotspots = prefs[Keys.TRUSTED_HOTSPOTS]
+                ?.mapNotNull(::deserializeTrustedHotspot)
+                ?.distinctBy { it.key }
+                ?.sortedBy { it.normalizedSsid.lowercase() }
+                ?: emptyList()
         )
     }
 
@@ -494,6 +521,31 @@ class GatewayPreferencesRepository(context: Context) {
             name = name,
             url = url,
             bootstrapIps = safeBoot,
+            note = note
+        )
+    }
+
+    private fun serializeTrustedHotspot(rule: TrustedHotspotRule): String? {
+        val ssid = rule.normalizedSsid.replace("|", " ").replace(Regex("[\\r\\n]"), " ").trim().take(64)
+        if (ssid.isEmpty()) return null
+        val bssid = rule.normalizedBssid.orEmpty().replace("|", "")
+        val preferredIp = rule.preferredHostIp?.trim()?.takeIf { ProxySecurityGuard.isPrivateLanIpv4(it) }.orEmpty()
+        val note = rule.note.replace("|", " ").replace(Regex("[\\r\\n]"), " ").trim().take(60)
+        return "$ssid|$bssid|$preferredIp|$note"
+    }
+
+    private fun deserializeTrustedHotspot(raw: String): TrustedHotspotRule? {
+        val parts = raw.split("|", limit = 4)
+        if (parts.isEmpty()) return null
+        val ssid = parts[0].trim()
+        if (ssid.isEmpty()) return null
+        val bssid = parts.getOrNull(1)?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+        val preferredIp = parts.getOrNull(2)?.trim()?.takeIf { ProxySecurityGuard.isPrivateLanIpv4(it) }
+        val note = parts.getOrNull(3).orEmpty().trim()
+        return TrustedHotspotRule(
+            ssid = ssid,
+            bssid = bssid,
+            preferredHostIp = preferredIp,
             note = note
         )
     }

@@ -203,6 +203,7 @@ object RelayHostDiscovery {
         val fields = parseJsonFields(rawPayload)
 
         if (fields.strings["service"] != "RelayGate") return null
+        if (fields.strings["status"] == "stopped") return null
         val advertisedIp = fields.strings["ip"]?.trim().orEmpty()
         val ip = when {
             ProxySecurityGuard.isPrivateLanIpv4(advertisedIp) -> advertisedIp
@@ -232,6 +233,22 @@ object RelayHostDiscovery {
             dnsRunning = fields.bools["dnsUp"] ?: true,
             authRequired = fields.bools["auth"] ?: false
         )
+    }
+
+    /**
+     * Parses a UDP Host shutdown goodbye beacon from [HostBeaconBroadcaster.buildGoodbyePayload]
+     * and returns the verified private LAN Host IP, or `null` otherwise.
+     */
+    fun parseGoodbyeHostIp(rawPayload: String, senderIpFallback: String? = null): String? {
+        if (!rawPayload.contains("\"RelayGate\"") || !rawPayload.contains("\"stopped\"")) return null
+        val fields = parseJsonFields(rawPayload)
+        if (fields.strings["service"] != "RelayGate" || fields.strings["status"] != "stopped") return null
+        val advertisedIp = fields.strings["ip"]?.trim().orEmpty()
+        return when {
+            ProxySecurityGuard.isPrivateLanIpv4(advertisedIp) -> advertisedIp
+            ProxySecurityGuard.isPrivateLanIpv4(senderIpFallback) -> senderIpFallback!!.trim()
+            else -> null
+        }
     }
 
     /**

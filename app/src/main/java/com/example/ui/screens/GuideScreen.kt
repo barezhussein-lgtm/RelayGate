@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -31,6 +29,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Speed
@@ -43,7 +42,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -64,8 +62,11 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.AdaptiveLayoutSpec
 import com.example.ui.components.CompactChoiceChip
+import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.ProtocolPill
+import com.example.ui.components.RelayCardSurface
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.TonalIconBadge
 
 enum class GuideCategory(val id: String, val label: String) {
     ALL("all", "All Topics"),
@@ -257,6 +258,9 @@ fun GuideScreen(
     val visibleTopics = remember(searchQuery, selectedCategory) {
         RelayGateGuideCatalog.filterTopics(searchQuery, selectedCategory)
     }
+    val topicPairs = remember(visibleTopics, adaptiveSpec.cardColumns) {
+        if (adaptiveSpec.cardColumns >= 2) visibleTopics.chunked(2) else emptyList()
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -272,36 +276,26 @@ fun GuideScreen(
         ) {
             // Guide Header & Quick Jump Card
             item(key = "guide_header", contentType = "header") {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                RelayCardSurface(
                     shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    accentBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.MenuBook,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
+                            TonalIconBadge(
+                                icon = Icons.Rounded.MenuBook,
+                                contentDescription = null,
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                iconTint = MaterialTheme.colorScheme.primary
+                            )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = stringResource(R.string.guide_title),
@@ -317,40 +311,71 @@ fun GuideScreen(
                             }
                         }
 
-                        if (!isClientMode) {
+                        if (isClientMode) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 FilledTonalButton(
                                     onClick = onJumpToGateway,
+                                    shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
-                                        .testTag("guide_jump_gateway"),
+                                        .testTag("guide_jump_tunnel"),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                                 ) {
-                                    Text("Gateway", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                                FilledTonalButton(
-                                    onClick = onJumpToMonitor,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .heightIn(min = 48.dp)
-                                        .testTag("guide_jump_monitor"),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                                ) {
-                                    Text("Monitor", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(stringResource(R.string.nav_tunnel), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(
                                     onClick = onJumpToConfig,
+                                    shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .weight(1f)
                                         .heightIn(min = 48.dp)
                                         .testTag("guide_jump_config"),
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                                 ) {
-                                    Text("Config", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(stringResource(R.string.nav_settings), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onJumpToGateway,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("guide_jump_gateway"),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                ) {
+                                    Text(stringResource(R.string.nav_gateway), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                FilledTonalButton(
+                                    onClick = onJumpToMonitor,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("guide_jump_monitor"),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                ) {
+                                    Text(stringResource(R.string.nav_clients), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = onJumpToConfig,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("guide_jump_config"),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                ) {
+                                    Text(stringResource(R.string.nav_settings), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -367,6 +392,7 @@ fun GuideScreen(
                         .fillMaxWidth()
                         .testTag("guide_search_input"),
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
                     placeholder = { Text(stringResource(R.string.guide_search_placeholder)) },
                     leadingIcon = {
                         Icon(
@@ -409,6 +435,7 @@ fun GuideScreen(
             item(key = "guide_section_header", contentType = "section_header") {
                 SectionHeader(
                     title = "Feature Reference (${visibleTopics.size})",
+                    accentColor = MaterialTheme.colorScheme.primary,
                     trailing = {
                         Text(
                             text = "Tap any card to expand",
@@ -421,33 +448,47 @@ fun GuideScreen(
 
             if (visibleTopics.isEmpty()) {
                 item(key = "guide_empty", contentType = "empty_state") {
-                    Surface(
+                    EmptyStatePanel(
+                        icon = Icons.Rounded.SearchOff,
+                        title = "No Matching Topics",
+                        subtitle = "No guide topics match \"$searchQuery\" in ${selectedCategory.label}.",
+                        iconTint = MaterialTheme.colorScheme.secondary,
+                        iconContainerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                        actionLabel = "Reset Filters",
+                        onAction = {
+                            searchQuery = ""
+                            selectedCategory = GuideCategory.ALL
+                        }
+                    )
+                }
+            } else if (adaptiveSpec.cardColumns >= 2) {
+                items(
+                    items = topicPairs,
+                    key = { pair -> pair.joinToString("|") { it.id } },
+                    contentType = { "topic_card_pair" }
+                ) { pair ->
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "No guide topics match \"$searchQuery\".",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            OutlinedButton(
-                                onClick = {
-                                    searchQuery = ""
-                                    selectedCategory = GuideCategory.ALL
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp)
-                            ) {
-                                Text("Reset Filters")
+                        pair.forEach { topic ->
+                            val expanded = searchQuery.isNotBlank() || topic.id in expandedTopicIds
+                            Box(modifier = Modifier.weight(1f)) {
+                                FeatureGuideTopicCard(
+                                    topic = topic,
+                                    expanded = expanded,
+                                    onToggleExpand = {
+                                        expandedTopicIds = if (topic.id in expandedTopicIds) {
+                                            expandedTopicIds - topic.id
+                                        } else {
+                                            expandedTopicIds + topic.id
+                                        }
+                                    }
+                                )
                             }
+                        }
+                        if (pair.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -479,22 +520,16 @@ private fun FeatureGuideTopicCard(
     expanded: Boolean,
     onToggleExpand: () -> Unit
 ) {
-    Surface(
+    RelayCardSurface(
         modifier = Modifier
-            .fillMaxWidth()
             .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onToggleExpand)
             .testTag("guide_topic_${topic.id}"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(
-            width = if (expanded) 1.25.dp else 1.dp,
-            color = if (expanded) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+        accentBorderColor = if (expanded) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+        } else {
+            null
+        }
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -505,20 +540,12 @@ private fun FeatureGuideTopicCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                    modifier = Modifier.size(38.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = topic.icon,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
+                TonalIconBadge(
+                    icon = topic.icon,
+                    contentDescription = null,
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    iconTint = MaterialTheme.colorScheme.secondary
+                )
 
                 Column(
                     modifier = Modifier.weight(1f),
@@ -563,7 +590,7 @@ private fun FeatureGuideTopicCard(
                         .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     topic.bullets.forEach { bullet ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

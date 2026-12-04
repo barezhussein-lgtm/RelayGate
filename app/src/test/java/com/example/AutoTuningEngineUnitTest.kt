@@ -450,4 +450,77 @@ class AutoTuningEngineUnitTest {
         assertFalse(idleEval.nextConfig.localProxyHealthMonitorEnabled)
         assertEquals(AutoTuningEngine.IDLE_LOOP_INTERVAL_MS, idleEval.nextCheckDelayMs)
     }
+
+    @Test
+    fun poolEvictionChurnScalesSocketPoolAndTightensStaleTtl() {
+        val cfg = GatewayConfig(
+            autoTuningEnabled = true,
+            autoTuningGoal = AutoTuningGoal.MAX_SPEED_LATENCY,
+            autoTuneDohProvider = false,
+            autoTuneClientVpn = false,
+            autoTuneSafetyDiscovery = false,
+            httpUpstreamPoolMaxTotal = 24,
+            httpUpstreamPoolIdleTtlSec = 25
+        )
+        // High evictions + very low hit rate on healthy heap -> expands cap to 40 and tightens TTL to 15s
+        val result = AutoTuningEngine.evaluate(
+            AutoTuningInputs(
+                config = cfg,
+                gatewayRunning = true,
+                activeClientCount = 1,
+                currentTotalBps = 2_000_000L,
+                memoryTier = MemoryHealthTier.OPTIMAL,
+                httpPoolActiveCount = 21,
+                httpPoolHitRatePercent = 12,
+                httpPoolEvictions = 14L,
+                nowMs = 500_000L,
+                forceImmediate = true
+            )
+        )
+        assertTrue(result.changed)
+        assertEquals(40, result.nextConfig.httpUpstreamPoolMaxTotal)
+        assertEquals(15, result.nextConfig.httpUpstreamPoolIdleTtlSec)
+        assertEquals(AutoTuneDomain.PROXY_QOS, result.decisions.first().domain)
+    }
+
+    @Test
+    fun screenOffIdleRelaxesCadenceSkipsDohBenchmarksAndClientRolePausesHostProbe() {
+        val clientCfg = GatewayConfig(
+            appRole = com.example.model.AppRole.CLIENT,
+            autoTuningEnabled = true,
+            autoTuneProxyQos = false,
+            autoTuneClientVpn = false,
+            autoTuneDohProvider = true,
+            localProxyHealthMonitorEnabled = true
+        )
+        val screenOffIdleInputs = AutoTuningInputs(
+            config = clientCfg,
+            gatewayRunning = false,
+            clientTunnelConnected = true,
+            activeClientCount = 0,
+            currentTotalBps = 0L,
+            isScreenInteractive = false,
+            nowMs = 600_000L,
+            forceImmediate = false
+        )
+
+        // Screen off + zero traffic -> pauses Host loopback health probe and skips background DoH benchmark
+        val eval = AutoTuningEngine.evaluate(screenOffIdleInputs)
+        assertFalse(eval.nextConfig.localProxyHealthMonitorEnabled)
+        assertEquals(AutoTuningEngine.IDLE_SCREEN_OFF_INTERVAL_MS, eval.nextCheckDelayMs)
+        assertFalse(AutoTuningEngine.shouldRunDohBenchmark(screenOffIdleInputs, lastDohBenchMs = 0L))
+
+        // Stopped gateway + stopped client tunnel -> skips periodic DoH benchmark unless forced
+        val stoppedInputs = screenOffIdleInputs.copy(
+            clientTunnelConnected = false,
+            isScreenInteractive = true
+        )
+        assertFalse(AutoTuningEngine.shouldRunDohBenchmark(stoppedInputs, lastDohBenchMs = 0L))
+        assertTrue(
+            AutoTuningEngine.shouldRunDohBenchmark(
+                stoppedInputs.copy(forceImmediate = true),
+                lastDohBenchMs = 0L
+            )
+        )
+    }
 }

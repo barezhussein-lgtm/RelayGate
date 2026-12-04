@@ -24,6 +24,19 @@ val JetBrainsMonoFontFamily = FontFamily(
     Font(R.font.jetbrains_mono, FontWeight.Normal)
 )
 
+/**
+ * Applies tabular numerals (`tnum`) and clean line-height behavior for live counters,
+ * throughput telemetry, IP addresses, ports, and uptime readouts so values never jitter horizontally.
+ */
+fun TextStyle.tabularMono(fontWeight: FontWeight = this.fontWeight ?: FontWeight.SemiBold): TextStyle =
+    copy(
+        fontFamily = JetBrainsMonoFontFamily,
+        fontWeight = fontWeight,
+        fontFeatureSettings = "tnum"
+    )
+
+fun TextStyle.tabularNumbers(): TextStyle = copy(fontFeatureSettings = "tnum")
+
 @Suppress("DEPRECATION")
 private val CleanPlatformTextStyle = PlatformTextStyle(
     includeFontPadding = false
@@ -39,8 +52,8 @@ val RelayGateTypography = Typography(
         fontFamily = SpaceGroteskFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 30.sp,
-        lineHeight = 40.sp,
-        letterSpacing = (-0.4).sp,
+        lineHeight = 38.sp,
+        letterSpacing = (-0.5).sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -48,8 +61,8 @@ val RelayGateTypography = Typography(
         fontFamily = SpaceGroteskFontFamily,
         fontWeight = FontWeight.Bold,
         fontSize = 23.sp,
-        lineHeight = 32.sp,
-        letterSpacing = (-0.2).sp,
+        lineHeight = 30.sp,
+        letterSpacing = (-0.25).sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -57,7 +70,8 @@ val RelayGateTypography = Typography(
         fontFamily = SpaceGroteskFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
-        lineHeight = 28.sp,
+        lineHeight = 27.sp,
+        letterSpacing = (-0.15).sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -65,7 +79,8 @@ val RelayGateTypography = Typography(
         fontFamily = SpaceGroteskFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 18.sp,
-        lineHeight = 26.sp,
+        lineHeight = 25.sp,
+        letterSpacing = (-0.1).sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -74,7 +89,7 @@ val RelayGateTypography = Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
         lineHeight = 22.sp,
-        letterSpacing = 0.1.sp,
+        letterSpacing = 0.05.sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -91,7 +106,7 @@ val RelayGateTypography = Typography(
         fontFamily = InterFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
-        lineHeight = 23.sp,
+        lineHeight = 22.sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -107,7 +122,7 @@ val RelayGateTypography = Typography(
         fontFamily = InterFontFamily,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        lineHeight = 18.sp,
+        lineHeight = 17.5.sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     ),
@@ -115,7 +130,7 @@ val RelayGateTypography = Typography(
         fontFamily = SpaceGroteskFontFamily,
         fontWeight = FontWeight.SemiBold,
         fontSize = 13.sp,
-        lineHeight = 19.sp,
+        lineHeight = 18.sp,
         letterSpacing = 0.15.sp,
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
@@ -133,8 +148,9 @@ val RelayGateTypography = Typography(
         fontFamily = JetBrainsMonoFontFamily,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.2.sp,
+        lineHeight = 15.sp,
+        letterSpacing = 0.25.sp,
+        fontFeatureSettings = "tnum",
         platformStyle = CleanPlatformTextStyle,
         lineHeightStyle = BalancedLineHeightStyle
     )

@@ -206,4 +206,20 @@ class HotPathOptimizationUnitTest {
         assertEquals(0, TunPacketRelay.computeOnesComplementChecksum(icmpScratch, 0, 20))
         assertEquals(0, TunPacketRelay.computeOnesComplementChecksum(icmpScratch, 20, icmpLen - 20))
     }
+
+    @Test
+    fun telemetryStore_updateDnsCacheSizeBatchesNonZeroAndFlushesZeroImmediately() {
+        GatewayTelemetryStore.updateDnsCacheSize(0)
+        GatewayTelemetryStore.publishSecondTick(allowIdleSkip = false)
+        assertEquals(0, GatewayTelemetryStore.telemetry.value.dnsCacheEntries)
+
+        GatewayTelemetryStore.updateDnsCacheSize(42)
+        // Non-zero update is batched until the 1Hz tick publishes it
+        assertTrue(GatewayTelemetryStore.publishSecondTick(allowIdleSkip = true))
+        assertEquals(42, GatewayTelemetryStore.telemetry.value.dnsCacheEntries)
+
+        // Explicit flush to 0 updates the telemetry snapshot immediately
+        GatewayTelemetryStore.updateDnsCacheSize(0)
+        assertEquals(0, GatewayTelemetryStore.telemetry.value.dnsCacheEntries)
+    }
 }

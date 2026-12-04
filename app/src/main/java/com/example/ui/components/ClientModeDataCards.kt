@@ -91,18 +91,13 @@ fun ClientLiveDataTelemetryCard(
         0L
     }
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("client_live_telemetry_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    RelayCardSurface(
+        modifier = modifier.testTag("client_live_telemetry_card")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Header + Live Rate Badges
@@ -167,10 +162,8 @@ fun ClientLiveDataTelemetryCard(
             }
 
             // Real-Time Throughput Sparkline
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            RelayInsetWell(
+                containerColor = MaterialTheme.colorScheme.surfaceContainerLowest
             ) {
                 Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
                     ThroughputSparkline(samples = clientState.throughputHistory)
@@ -506,7 +499,7 @@ fun ClientVpnDataHandlingCard(
             ClientDataToggleRow(
                 icon = Icons.Rounded.AutoMode,
                 title = "Auto-Reconnect Watchdog",
-                subtitle = "Monitors Host RTT every 6s and automatically rebuilds the tunnel after Wi-Fi blips.",
+                subtitle = "Detects turned-off Host Gateways to disconnect cleanly, keeps scanning in background, and auto-connects when a Host returns.",
                 checked = if (isAlwaysOn || isLockdownEnabled) true else settings.autoReconnect,
                 enabled = !(isAlwaysOn || isLockdownEnabled),
                 onCheckedChange = onToggleAutoReconnect,

@@ -30,6 +30,8 @@ import com.example.network.HostBeaconBroadcaster
 import com.example.network.HttpHttpsProxyServer
 import com.example.network.MemoryHealthMonitor
 import com.example.network.NetworkMonitor
+import com.example.network.PowerModeCoordinator
+import com.example.network.ProxyConcurrencyPools
 import com.example.network.RelayBackpressureController
 import com.example.network.SocketRelayEngine
 import com.example.network.Socks5ProxyServer
@@ -41,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -48,6 +51,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ProxyGatewayService : Service() {
 
@@ -62,6 +67,25 @@ class ProxyGatewayService : Service() {
         private const val NOTIFICATION_ID = 4108
         private const val WAKELOCK_LEASE_MS = 60L * 60L * 1000L // 60 min rolling lease
         private const val WAKELOCK_RENEW_INTERVAL_MS = 25L * 60L * 1000L // renew every 25 min
+        internal const val IDLE_LOCK_RELEASE_MS = 25_000L
+        internal const val TICKER_ACTIVE_MS = 1_000L
+        internal const val TICKER_IDLE_INTERACTIVE_MS = 4_000L
+        internal const val TICKER_IDLE_SCREEN_OFF_MS = 12_000L
+
+        internal fun shouldHoldRadioLocks(
+            activeConnections: Int,
+            millisSinceLastTraffic: Long
+        ): Boolean = activeConnections > 0 || millisSinceLastTraffic < IDLE_LOCK_RELEASE_MS
+
+        internal fun computeTickerDelayMs(
+            isIdle: Boolean,
+            millisSinceLastTraffic: Long,
+            isScreenInteractive: Boolean
+        ): Long = when {
+            !isIdle || millisSinceLastTraffic < 10_000L -> TICKER_ACTIVE_MS
+            isScreenInteractive -> TICKER_IDLE_INTERACTIVE_MS
+            else -> TICKER_IDLE_SCREEN_OFF_MS
+        }
 
         fun startService(context: Context) {
             val intent = Intent(context, ProxyGatewayService::class.java).apply {
@@ -146,6 +170,24 @@ class ProxyGatewayService : Service() {
     @Volatile
     private var lastTrafficActivityMs: Long = System.currentTimeMillis()
 
+    @Volatile
+    private var radioLocksHeld: Boolean = false
+
+    private val trafficSeenSinceTick = AtomicBoolean(false)
+    private val radioLockAcquireRequested = AtomicBoolean(false)
+    private val lockSync = Any()
+    private val tickerWakeChannel = Channel<Unit>(capacity = Channel.CONFLATED)
+
+    private val powerManager: PowerManager? by lazy {
+        getSystemService(Context.POWER_SERVICE) as? PowerManager
+    }
+    private val wifiManager: WifiManager? by lazy {
+        applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    }
+    private val notificationManager: NotificationManager? by lazy {
+        getSystemService(NotificationManager::class.java)
+    }
+
     private lateinit var httpServer: HttpHttpsProxyServer
     private lateinit var socksServer: Socks5ProxyServer
     private lateinit var dnsServer: DohDnsServer
@@ -160,9 +202,18 @@ class ProxyGatewayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PowerModeCoordinator.init(applicationContext)
+        serviceScope.launch {
+            PowerModeCoordinator.wakeEvents.collect {
+                tickerWakeChannel.trySend(Unit)
+            }
+        }
         preferencesRepository = GatewayPreferencesRepository.getInstance(applicationContext)
-        val auditRepo = AuditLogRepository.getInstance(applicationContext)
-        GatewayTelemetryStore.attachAuditRepository(auditRepo)
+        val auditRepoProvider: () -> AuditLogRepository = {
+            AuditLogRepository.getInstance(applicationContext)
+        }
+        GatewayTelemetryStore.attachAuditRepositoryProvider(auditRepoProvider)
+        GatewayTelemetryStore.attachTrafficActivityListener { onTrafficActivityPulse() }
         networkMonitor = NetworkMonitor.getInstance(applicationContext).apply { retainMonitoring() }
         dohResolver = DohResolver(
             socketFactory = networkMonitor.createVpnAwareSocketFactory(
@@ -172,7 +223,7 @@ class ProxyGatewayService : Service() {
             upstreamConfigProvider = { activeConfig }
         )
         MemoryHealthMonitor.attachHooks(
-            auditRepository = auditRepo,
+            auditRepositoryProvider = auditRepoProvider,
             onTrimDns = { aggressive -> dohResolver.trimCache(aggressive) },
             onTrimProxyPools = { aggressive ->
                 if (::httpServer.isInitialized) httpServer.trimUpstreamPool(aggressive) else 0
@@ -239,7 +290,8 @@ class ProxyGatewayService : Service() {
             configProvider = { activeConfig },
             preferredLanIpProvider = lanIpProvider,
             isVpnActiveProvider = isVpnActiveProvider,
-            bridgeRunningProvider = bridgeRunningProvider
+            bridgeRunningProvider = bridgeRunningProvider,
+            isScreenInteractiveProvider = { isScreenInteractive() }
         )
         GatewayTelemetryStore.attachHttpPoolStatsProvider {
             if (::httpServer.isInitialized) httpServer.upstreamPoolStats() else null
@@ -458,12 +510,20 @@ class ProxyGatewayService : Service() {
         networkObserverJob = serviceScope.launch {
             var lastVpnActive: Boolean? = null
             var lastVpnIfName: String? = null
+            var lastStateTriple: Triple<com.example.model.VpnStatusInfo, List<com.example.model.NetworkInterfaceInfo>, com.example.model.WifiDirectHotspotState>? = null
+            var lastGatewayRunning: Boolean? = null
             combine(
                 networkMonitor.vpnStatus,
                 networkMonitor.interfaces,
                 WifiDirectHotspotManager.state
-            ) { vpn, ifaces, wd -> Triple(vpn, ifaces, wd) }.collect { (vpn, ifaces, wd) ->
+            ) { vpn, ifaces, wd -> Triple(vpn, ifaces, wd) }.collect { state ->
+                val (vpn, ifaces, wd) = state
                 val isRunning = GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING
+                if (state == lastStateTriple && isRunning == lastGatewayRunning) {
+                    return@collect
+                }
+                lastStateTriple = state
+                lastGatewayRunning = isRunning
                 if (isRunning && ::httpServer.isInitialized && lastVpnActive != null &&
                     (lastVpnActive != vpn.isVpnActive || lastVpnIfName != vpn.vpnInterfaceName)
                 ) {
@@ -490,6 +550,7 @@ class ProxyGatewayService : Service() {
                 if (isRunning) {
                     updateRunningNotification(cfg, force = false)
                 }
+                tickerWakeChannel.trySend(Unit)
             }
         }
     }
@@ -528,6 +589,10 @@ class ProxyGatewayService : Service() {
             enabled = config.qosEnabled,
             profile = config.throughputProfile,
             priorities = config.clientPriorities
+        )
+        httpServer.configureUpstreamPool(
+            maxTotal = config.httpUpstreamPoolMaxTotal,
+            idleTtlSec = config.httpUpstreamPoolIdleTtlSec
         )
         GatewayTelemetryStore.setStatus(
             status = GatewayStatus.STARTING,
@@ -568,6 +633,11 @@ class ProxyGatewayService : Service() {
                 httpRunning = httpServer.isRunning,
                 socksRunning = socksServer.isRunning,
                 dnsRunning = dnsServer.isRunning
+            )
+            PowerModeCoordinator.reportWorkload(
+                gatewayRunning = true,
+                activeStreams = 0,
+                wakeReason = "gateway_started"
             )
 
             // Sync non-root Zero-Config WPAD/mDNS discovery & beacons
@@ -611,32 +681,72 @@ class ProxyGatewayService : Service() {
     private fun startTelemetryTicker() {
         telemetryJob?.cancel()
         telemetryJob = serviceScope.launch {
-            var tick = 0
+            var lastMemorySampleMs = System.currentTimeMillis()
+            var lastWatchdogMs = System.currentTimeMillis()
             while (isActive) {
+                val interactive = isScreenInteractive()
+                val sawRecentTraffic = trafficSeenSinceTick.getAndSet(false)
                 GatewayTelemetryStore.publishSecondTick(allowIdleSkip = true)
+                val now = System.currentTimeMillis()
                 val snap = GatewayTelemetryStore.telemetry.value
-                if (snap.activeConnections > 0 || snap.currentUpBps > 0L || snap.currentDownBps > 0L) {
-                    lastTrafficActivityMs = System.currentTimeMillis()
+                val isIdle = snap.activeConnections == 0 && snap.currentUpBps == 0L && snap.currentDownBps == 0L
+                PowerModeCoordinator.reportWorkload(
+                    gatewayRunning = true,
+                    activeStreams = snap.activeConnections
+                )
+                if (!isIdle || sawRecentTraffic) {
+                    lastTrafficActivityMs = now
                 }
-                // Sample memory every 10s instead of every 2s to cut idle CPU/GC overhead by 5x
-                if (tick % 10 == 0) {
+                val msSinceTraffic = (now - lastTrafficActivityMs).coerceAtLeast(0L)
+
+                // Release WakeLock + Low-Latency WifiLock when idle >= 25s so CPU & Wi-Fi PSM rest;
+                // ForegroundService + open ServerSockets keep listening and wake locks on first packet.
+                if (shouldHoldRadioLocks(snap.activeConnections, msSinceTraffic) || trafficSeenSinceTick.get()) {
+                    if (!radioLocksHeld || (now - lastWakeLockRenewMs) >= WAKELOCK_RENEW_INTERVAL_MS) {
+                        acquireKeepAliveLocks(forceRenew = !radioLocksHeld || (now - lastWakeLockRenewMs) >= WAKELOCK_RENEW_INTERVAL_MS)
+                    }
+                } else if (radioLocksHeld) {
+                    releaseKeepAliveLocks()
+                }
+
+                val memIntervalMs = if (isIdle && !interactive) 30_000L else 10_000L
+                if (now - lastMemorySampleMs >= memIntervalMs) {
+                    lastMemorySampleMs = now
                     MemoryHealthMonitor.sampleNow()
                 }
-                // Background Keep-Alive & Self-Healing Watchdog every 15 seconds
-                if (tick > 0 && tick % 15 == 0) {
-                    runBackgroundWatchdog()
+
+                val watchdogIntervalMs = if (isIdle && !interactive) 30_000L else 15_000L
+                if (now - lastWatchdogMs >= watchdogIntervalMs) {
+                    lastWatchdogMs = now
+                    runBackgroundWatchdog(now)
                 }
-                tick++
-                delay(1000L)
+
+                // True event-driven screen-off standby: once idle >= 25s (radio locks released) and
+                // screen is off, suspend on tickerWakeChannel instead of polling every 12s forever.
+                if (!interactive && isIdle && !radioLocksHeld && !trafficSeenSinceTick.get()) {
+                    val idleMinutes = activeConfig.idleStandbyMinutes
+                    if (idleMinutes > 0) {
+                        val remainingStandbyMs = (idleMinutes.toLong() * 60_000L - msSinceTraffic).coerceAtLeast(1_000L)
+                        withTimeoutOrNull(remainingStandbyMs) { tickerWakeChannel.receive() }
+                    } else {
+                        tickerWakeChannel.receive()
+                    }
+                } else {
+                    val sleepMs = computeTickerDelayMs(
+                        isIdle = isIdle,
+                        millisSinceLastTraffic = msSinceTraffic,
+                        isScreenInteractive = interactive
+                    )
+                    withTimeoutOrNull(sleepMs) { tickerWakeChannel.receive() }
+                }
             }
         }
     }
 
-    private suspend fun runBackgroundWatchdog() {
+    private suspend fun runBackgroundWatchdog(now: Long = System.currentTimeMillis()) {
         val telemetry = GatewayTelemetryStore.telemetry.value
         if (telemetry.status != GatewayStatus.RUNNING) return
 
-        val now = System.currentTimeMillis()
         val cfg = activeConfig
 
         // 0. Opt-in Idle Gateway Auto-Standby (off when idleStandbyMinutes == 0)
@@ -657,9 +767,12 @@ class ProxyGatewayService : Service() {
             return
         }
 
-        // 1. Periodically renew rolling WakeLock lease & ensure WifiLock stays held during multi-hour sessions
-        if (now - lastWakeLockRenewMs >= WAKELOCK_RENEW_INTERVAL_MS || wakeLock?.isHeld != true || wifiLock?.isHeld != true) {
-            acquireKeepAliveLocks(forceRenew = true)
+        // 1. Renew WakeLock/WifiLock only when demand-driven active/recent traffic expects locks held
+        val msSinceTraffic = (now - lastTrafficActivityMs).coerceAtLeast(0L)
+        if (shouldHoldRadioLocks(telemetry.activeConnections, msSinceTraffic)) {
+            if (now - lastWakeLockRenewMs >= WAKELOCK_RENEW_INTERVAL_MS || wakeLock?.isHeld != true || wifiLock?.isHeld != true) {
+                acquireKeepAliveLocks(forceRenew = true)
+            }
         }
 
         // 2. Refresh notification only if the active hotspot/LAN IP changed in the background
@@ -744,10 +857,10 @@ class ProxyGatewayService : Service() {
     }
 
     private fun stopAllServersInternal() {
-        stopAllServersSyncForTeardown()
+        stopAllServersSyncForTeardown(sendGoodbye = true)
     }
 
-    private fun stopAllServersSyncForTeardown() {
+    private fun stopAllServersSyncForTeardown(sendGoodbye: Boolean = false) {
         telemetryJob?.cancel()
         telemetryJob = null
         configObserverJob?.cancel()
@@ -759,7 +872,11 @@ class ProxyGatewayService : Service() {
             udpBeaconActive = false,
             pacEndpointActive = false
         )
+        if (sendGoodbye) {
+            hostBeaconBroadcaster.broadcastGoodbye()
+        }
         stopServersOnly()
+        trafficSeenSinceTick.set(false)
         releaseKeepAliveLocks()
         GatewayTelemetryStore.flushPendingAuditVolume()
         if (GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING) {
@@ -775,6 +892,7 @@ class ProxyGatewayService : Service() {
             socksRunning = false,
             dnsRunning = false
         )
+        PowerModeCoordinator.reportWorkload(gatewayRunning = false, activeStreams = 0)
         requestTileRefresh()
         if (isForegroundActive) {
             runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
@@ -792,24 +910,47 @@ class ProxyGatewayService : Service() {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun acquireKeepAliveLocks(forceRenew: Boolean = false) {
-        runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (wakeLock == null) {
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RelayGate::ProxyGatewayLock").apply {
-                    setReferenceCounted(false)
+    private fun isScreenInteractive(): Boolean =
+        runCatching { powerManager?.isInteractive ?: true }.getOrDefault(true)
+
+    private fun onTrafficActivityPulse() {
+        trafficSeenSinceTick.set(true)
+        if (!radioLocksHeld &&
+            GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING &&
+            radioLockAcquireRequested.compareAndSet(false, true)
+        ) {
+            PowerModeCoordinator.reportWorkload(gatewayRunning = true, trafficPulse = true)
+            serviceScope.launch(ProxyConcurrencyPools.controlPlaneDispatcher) {
+                try {
+                    if (!radioLocksHeld && GatewayTelemetryStore.telemetry.value.status == GatewayStatus.RUNNING) {
+                        acquireKeepAliveLocks(forceRenew = false)
+                        tickerWakeChannel.trySend(Unit)
+                    }
+                } finally {
+                    radioLockAcquireRequested.set(false)
                 }
             }
-            if (forceRenew || wakeLock?.isHeld != true) {
-                wakeLock?.acquire(WAKELOCK_LEASE_MS)
-                lastWakeLockRenewMs = System.currentTimeMillis()
-            }
         }
+    }
 
-        runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            if (wm != null) {
+    @Suppress("DEPRECATION")
+    private fun acquireKeepAliveLocks(forceRenew: Boolean = false) {
+        synchronized(lockSync) {
+            runCatching {
+                val pm = powerManager ?: return@runCatching
+                if (wakeLock == null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RelayGate::ProxyGatewayLock").apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (forceRenew || wakeLock?.isHeld != true) {
+                    wakeLock?.acquire(WAKELOCK_LEASE_MS)
+                    lastWakeLockRenewMs = System.currentTimeMillis()
+                }
+            }
+
+            runCatching {
+                val wm = wifiManager ?: return@runCatching
                 if (wifiLock == null) {
                     val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -824,19 +965,21 @@ class ProxyGatewayService : Service() {
                     wifiLock?.acquire()
                 }
             }
+            radioLocksHeld = true
         }
     }
 
     private fun releaseKeepAliveLocks() {
-        runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
+        synchronized(lockSync) {
+            radioLocksHeld = false
+            runCatching {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+            }
+            runCatching {
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+            }
+            lastWakeLockRenewMs = 0L
         }
-        wakeLock = null
-        runCatching {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        }
-        wifiLock = null
-        lastWakeLockRenewMs = 0L
     }
 
     private fun createNotificationChannel() {
@@ -900,8 +1043,7 @@ class ProxyGatewayService : Service() {
         if (!force && summary == lastNotifiedSummary) return
         lastNotifiedSummary = summary
         runCatching {
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.notify(NOTIFICATION_ID, buildNotification(summary))
+            notificationManager?.notify(NOTIFICATION_ID, buildNotification(summary))
         }
     }
 
@@ -944,6 +1086,7 @@ class ProxyGatewayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        GatewayTelemetryStore.attachTrafficActivityListener(null)
         stopAllServersSyncForTeardown()
         GatewayTelemetryStore.attachHttpPoolStatsProvider(null)
         runCatching { application.unregisterComponentCallbacks(MemoryHealthMonitor) }

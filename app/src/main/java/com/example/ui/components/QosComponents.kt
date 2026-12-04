@@ -45,6 +45,8 @@ import com.example.model.QosTelemetrySnapshot
 import com.example.model.ThroughputProfile
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RelayTheme
+import com.example.ui.theme.tabularMono
+import com.example.ui.theme.tabularNumbers
 
 /**
  * Interactive live Multi-Device QoS & Max Speed status strip shown on Gateway & Clients screens.
@@ -88,16 +90,10 @@ fun QosStatusStrip(
         else -> "${throughputProfile.label} • 100% burst on demand, reserved floor ready"
     }
 
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("${switchTag}_strip"),
-        shape = MaterialTheme.shapes.medium,
-        color = container,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (qosEnabled) accent.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant
-        )
+    RelayCardSurface(
+        modifier = modifier.testTag("${switchTag}_strip"),
+        containerColor = container,
+        accentBorderColor = if (qosEnabled) accent.copy(alpha = 0.45f) else null
     ) {
         Row(
             modifier = Modifier
@@ -283,13 +279,8 @@ fun SpeedQosConfigCard(
     onToggleQos: (Boolean) -> Unit,
     onSelectProfile: (ThroughputProfile) -> Unit
 ) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("config_speed_qos_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    RelayCardSurface(
+        modifier = Modifier.testTag("config_speed_qos_card")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // 1. Master Fair QoS Toggle
@@ -300,20 +291,12 @@ fun SpeedQosConfigCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.size(40.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Rounded.FlashOn,
-                            contentDescription = stringResource(R.string.cd_qos_engine),
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                }
+                TonalIconBadge(
+                    icon = Icons.Rounded.FlashOn,
+                    contentDescription = stringResource(R.string.cd_qos_engine),
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    iconTint = MaterialTheme.colorScheme.onSecondaryContainer
+                )
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -355,7 +338,7 @@ fun SpeedQosConfigCard(
                 )
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
             // 2. Throughput & Socket Buffer Profile Selector
             Column(
@@ -397,25 +380,22 @@ fun SpeedQosConfigCard(
                     }
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh
-                ) {
+                RelayInsetWell(containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
                             text = throughputProfile.summary,
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                            style = MaterialTheme.typography.labelSmall.tabularMono(),
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = "Isolated Control/DNS Pool (96 workers) • Elastic Relay Pool (512 workers) • Active ceiling: ${backpressureBudgetMb} MB",
-                            style = MaterialTheme.typography.labelSmall,
+                            style = MaterialTheme.typography.labelSmall.tabularNumbers(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

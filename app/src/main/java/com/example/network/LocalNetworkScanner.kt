@@ -74,8 +74,8 @@ object LocalNetworkScanner {
         val kind: InterfaceKind
     )
 
-    private data class MdnsNodeHint(
-        val hostname: String? = null,
+    private class MdnsNodeHint(
+        @Volatile var hostname: String? = null,
         val services: MutableSet<String> = ConcurrentHashMap.newKeySet()
     )
 
@@ -222,7 +222,7 @@ object LocalNetworkScanner {
                             val hint = mdnsHints.computeIfAbsent(hostAddr) { MdnsNodeHint() }
                             hint.services.add(serviceType)
                             if (cleanName != null) {
-                                mdnsHints[hostAddr] = hint.copy(hostname = cleanName)
+                                hint.hostname = cleanName
                             }
 
                             val mac = NeighborArpResolver.resolveMac(hostAddr)
@@ -342,6 +342,9 @@ object LocalNetworkScanner {
                             }
                             val done = probedCount.incrementAndGet()
                             if (done % 12 == 0 || done == totalHosts) {
+                                if (foundCount.get() > 0) {
+                                    GatewayTelemetryStore.refreshClientMetadata()
+                                }
                                 _state.update { cur ->
                                     cur.copy(
                                         scanProgress = (done.toFloat() / totalHosts.toFloat()).coerceIn(0.05f, 1f),
@@ -355,10 +358,8 @@ object LocalNetworkScanner {
             }
 
             // Refresh ARP cache once more after the sweep so newly resolved neighbors pick up MACs
-            val postSweepArp = NeighborArpResolver.refreshBlockingFromWorker()
-            if (postSweepArp.size > arpNeighbors.size) {
-                GatewayTelemetryStore.refreshClientMetadata()
-            }
+            NeighborArpResolver.refreshBlockingFromWorker()
+            GatewayTelemetryStore.refreshClientMetadata()
 
             // Evict passive LAN nodes that have not responded for > 3 minutes
             GatewayTelemetryStore.pruneStaleDiscoveredNodes()
@@ -519,7 +520,8 @@ object LocalNetworkScanner {
             probeLatencyMs = minRttMs,
             openServiceHints = hints,
             discoverySource = discoverySource,
-            refreshLastSeen = alive || mdnsHint != null
+            refreshLastSeen = alive || mdnsHint != null,
+            publishUpdate = false
         )
         return true
     }

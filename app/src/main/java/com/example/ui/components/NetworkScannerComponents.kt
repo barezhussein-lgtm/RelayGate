@@ -55,6 +55,7 @@ import com.example.model.NetworkScannerState
 import com.example.model.SignalStrengthLevel
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.RelayTheme
+import com.example.ui.theme.tabularMono
 
 /**
  * Returns a semantic Material Symbol icon matching the classified [NetworkDeviceType].
@@ -84,20 +85,13 @@ fun NetworkDiscoveryBar(
     onScanNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("network_discovery_bar"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (scannerState.isScanningNow) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
+    RelayCardSurface(
+        modifier = modifier.testTag("network_discovery_bar"),
+        accentBorderColor = if (scannerState.isScanningNow) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+        } else {
+            null
+        }
     ) {
         Column(
             modifier = Modifier
@@ -115,28 +109,20 @@ fun NetworkDiscoveryBar(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (autoScanEnabled || scannerState.isScanningNow) {
+                    TonalIconBadge(
+                        icon = Icons.Rounded.Radar,
+                        contentDescription = stringResource(R.string.cd_network_scanner),
+                        containerColor = if (autoScanEnabled || scannerState.isScanningNow) {
                             MaterialTheme.colorScheme.primaryContainer
                         } else {
                             MaterialTheme.colorScheme.surfaceContainerHigh
                         },
-                        modifier = Modifier.size(38.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Radar,
-                                contentDescription = stringResource(R.string.cd_network_scanner),
-                                tint = if (autoScanEnabled || scannerState.isScanningNow) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(20.dp)
-                            )
+                        iconTint = if (autoScanEnabled || scannerState.isScanningNow) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
                         }
-                    }
+                    )
 
                     Column(
                         modifier = Modifier.weight(1f),
@@ -160,9 +146,7 @@ fun NetworkDiscoveryBar(
                         }
                         Text(
                             text = buildScannerSubtitle(autoScanEnabled, scannerState),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFamily = JetBrainsMonoFontFamily
-                            ),
+                            style = MaterialTheme.typography.labelSmall.tabularMono(),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

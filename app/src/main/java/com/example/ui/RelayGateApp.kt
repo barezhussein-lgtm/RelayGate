@@ -18,82 +18,32 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Devices
-import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.MenuBook
-import androidx.compose.material.icons.outlined.Router
-import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.MenuBook
-import androidx.compose.material.icons.rounded.Palette
-import androidx.compose.material.icons.rounded.Router
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.VpnKey
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
-import androidx.compose.material3.NavigationDrawerItem
-import androidx.compose.material3.NavigationDrawerItemDefaults
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.NavigationRailItemDefaults
-import androidx.compose.material3.PermanentDrawerSheet
 import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -101,22 +51,13 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.example.R
-import com.example.model.AccessControlMode
-import com.example.model.AccessListType
 import com.example.model.AppRole
+import com.example.model.ClientTunnelStatus
 import com.example.model.DiscoveredRelayHost
 import com.example.model.GatewayStatus
-import com.example.network.AccessControlEngine
 import com.example.network.GatewayTelemetryStore
 import com.example.network.WifiDirectHotspotManager
-import com.example.ui.components.AppearanceQuickSheet
-import com.example.ui.components.AutoConnectStatusSheet
-import com.example.ui.components.MemoryHealthDialog
-import com.example.ui.components.ProtocolPill
-import com.example.ui.components.SpeedTestDialog
-import com.example.ui.components.WifiDirectJoinQrDialog
-import com.example.ui.components.formatRate
+import com.example.service.TrustedHotspotHandshakeService
 import com.example.ui.screens.ClientModeDashboard
 import com.example.ui.screens.ClientsScreen
 import com.example.ui.screens.ConfigScreen
@@ -124,6 +65,7 @@ import com.example.ui.screens.DnsTrafficScreen
 import com.example.ui.screens.DohProvidersScreen
 import com.example.ui.screens.GatewayScreen
 import com.example.ui.screens.GuideScreen
+import com.example.ui.screens.SettingsCategory
 import kotlinx.coroutines.launch
 
 const val ROUTE_GATEWAY = "gateway"
@@ -133,53 +75,6 @@ const val ROUTE_CONFIG = "config"
 const val ROUTE_GUIDE = "guide"
 const val ROUTE_DOH_PROVIDERS = "doh_providers"
 
-private data class NavDestinationItem(
-    val route: String,
-    val labelRes: Int,
-    val selectedIcon: ImageVector,
-    val unselectedIcon: ImageVector,
-    val testTag: String
-)
-
-private val navDestinations = listOf(
-    NavDestinationItem(
-        route = ROUTE_GATEWAY,
-        labelRes = R.string.nav_gateway,
-        selectedIcon = Icons.Rounded.Router,
-        unselectedIcon = Icons.Outlined.Router,
-        testTag = "nav_gateway"
-    ),
-    NavDestinationItem(
-        route = ROUTE_CLIENTS,
-        labelRes = R.string.nav_clients,
-        selectedIcon = Icons.Rounded.Devices,
-        unselectedIcon = Icons.Outlined.Devices,
-        testTag = "nav_clients"
-    ),
-    NavDestinationItem(
-        route = ROUTE_DNS,
-        labelRes = R.string.nav_dns,
-        selectedIcon = Icons.Rounded.Dns,
-        unselectedIcon = Icons.Outlined.Dns,
-        testTag = "nav_dns"
-    ),
-    NavDestinationItem(
-        route = ROUTE_CONFIG,
-        labelRes = R.string.nav_config,
-        selectedIcon = Icons.Rounded.Tune,
-        unselectedIcon = Icons.Outlined.Tune,
-        testTag = "nav_config"
-    ),
-    NavDestinationItem(
-        route = ROUTE_GUIDE,
-        labelRes = R.string.nav_guide,
-        selectedIcon = Icons.Rounded.MenuBook,
-        unselectedIcon = Icons.Outlined.MenuBook,
-        testTag = "nav_guide"
-    )
-)
-
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RelayGateApp(
     viewModel: GatewayViewModel,
@@ -192,6 +87,7 @@ fun RelayGateApp(
     var showWifiDirectQrDialog by remember { mutableStateOf(false) }
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var pendingClientConnectHost by remember { mutableStateOf<DiscoveredRelayHost?>(null) }
+    var pendingSettingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: ROUTE_GATEWAY
@@ -244,6 +140,28 @@ fun RelayGateApp(
         }
     }
 
+    val trustedHotspotWifiPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true
+        if (granted) {
+            viewModel.triggerTrustedHotspotScanNow(showSnackbar)
+        } else {
+            showSnackbar("Location permission is needed on Android to read nearby Wi-Fi SSIDs.")
+        }
+    }
+
+    val trustedHotspotVpnConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.triggerTrustedHotspotScanNow(showSnackbar)
+            showSnackbar("VPN handshake approved — ready for automatic hotspot handshakes.")
+        } else {
+            showSnackbar("VPN approval cancelled. Approve VPN to let auto-handshake start the tunnel.")
+        }
+    }
+
     val onToggleWifiDirectWithPermission: (Boolean) -> Unit = remember(viewModel, context, showSnackbar, wifiDirectPermissionLauncher) {
         { enable ->
             if (enable) {
@@ -283,7 +201,7 @@ fun RelayGateApp(
             val isActiveOrWaiting = clientState.isConnected ||
                 clientState.isReconnecting ||
                 clientState.isWaitingForHost ||
-                clientState.status == com.example.model.ClientTunnelStatus.CONNECTING
+                clientState.status == ClientTunnelStatus.CONNECTING
             if (isActiveOrWaiting && clientState.isAlwaysOn) {
                 showSnackbar("Always-On VPN is controlled by Android Settings — disable Always-On there to disconnect.")
                 onOpenVpnSettings()
@@ -368,7 +286,6 @@ fun RelayGateApp(
     val onOpenBatterySettings: () -> Unit = remember(context, showSnackbar) {
         {
             val opened = runCatching {
-                // Opens RelayGate's App Info screen where user can set Battery -> Unrestricted (Play-compliant)
                 val appDetailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                     data = Uri.fromParts("package", context.packageName, null)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -443,9 +360,16 @@ fun RelayGateApp(
         }
     }
 
-    // Enforce Client Mode role scoping: keep Client Mode on Client Companion or Feature Guide
-    androidx.compose.runtime.LaunchedEffect(isClientMode, currentRoute) {
-        if (isClientMode && currentRoute != ROUTE_GATEWAY && currentRoute != ROUTE_GUIDE) {
+    val openSettingsCategory: (SettingsCategory) -> Unit = remember(navController, navigateTo) {
+        { category ->
+            pendingSettingsCategory = category
+            navigateTo(ROUTE_CONFIG)
+        }
+    }
+
+    // Enforce Client Mode role scoping: redirect Host-only routes back to Tunnel dashboard
+    LaunchedEffect(isClientMode, currentRoute) {
+        if (isClientMode && (currentRoute == ROUTE_CLIENTS || currentRoute == ROUTE_DNS)) {
             navController.navigate(ROUTE_GATEWAY) {
                 popUpTo(navController.graph.findStartDestination().id) {
                     inclusive = false
@@ -473,7 +397,7 @@ fun RelayGateApp(
             showSnackbar("Scanning Wi-Fi Direct & hotspot gateway…")
         }
     }
-    val onClientSelectHost: (com.example.model.DiscoveredRelayHost) -> Unit = remember(viewModel, showSnackbar) {
+    val onClientSelectHost: (DiscoveredRelayHost) -> Unit = remember(viewModel, showSnackbar) {
         { host ->
             viewModel.selectDiscoveredHost(host)
             val summary = viewModel.configState.value.clientPortSelection.endpointSummary(host)
@@ -484,6 +408,9 @@ fun RelayGateApp(
         { ip, http, socks, dns ->
             viewModel.verifyManualRelayHost(ip, http, socks, dns, showSnackbar)
         }
+    }
+    val onClientStopBackgroundWatch: () -> Unit = remember(viewModel, showSnackbar) {
+        { viewModel.stopClientBackgroundWatch(showSnackbar) }
     }
     val onClientUpdatePorts: (Boolean, Boolean, Boolean) -> Unit = remember(viewModel, showSnackbar) {
         { useHttp, useSocks, useDns ->
@@ -628,6 +555,47 @@ fun RelayGateApp(
         }
     }
 
+    val onGrantTrustedHotspotWifiPermission: () -> Unit = remember(trustedHotspotWifiPermissionLauncher) {
+        {
+            trustedHotspotWifiPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+    val onApproveTrustedHotspotVpnConsent: () -> Unit = remember(context, viewModel, trustedHotspotVpnConsentLauncher, showSnackbar) {
+        {
+            val prepareIntent = runCatching { VpnService.prepare(context) }.getOrNull()
+            if (prepareIntent != null) {
+                trustedHotspotVpnConsentLauncher.launch(prepareIntent)
+            } else {
+                viewModel.triggerTrustedHotspotScanNow(showSnackbar)
+            }
+        }
+    }
+    val onToggleTrustedHotspotAutoHandshake: (Boolean) -> Unit = remember(viewModel, context, showSnackbar, onGrantTrustedHotspotWifiPermission) {
+        { enabled ->
+            viewModel.setTrustedHotspotAutoHandshakeEnabled(enabled, showSnackbar)
+            if (enabled && !TrustedHotspotHandshakeService.hasWifiScanPermission(context)) {
+                onGrantTrustedHotspotWifiPermission()
+            }
+        }
+    }
+    val onToggleTrustRelayGateDirectHotspots: (Boolean) -> Unit = remember(viewModel, showSnackbar) {
+        { enabled -> viewModel.setTrustRelayGateDirectHotspots(enabled, showSnackbar) }
+    }
+    val onAddTrustedHotspot: (String, String?) -> Unit = remember(viewModel, showSnackbar) {
+        { ssid, bssid -> viewModel.addTrustedHotspot(rawSsid = ssid, rawBssid = bssid, onResult = showSnackbar) }
+    }
+    val onRemoveTrustedHotspot: (com.example.model.TrustedHotspotRule) -> Unit = remember(viewModel, showSnackbar) {
+        { rule -> viewModel.removeTrustedHotspot(rule, showSnackbar) }
+    }
+    val onScanTrustedHotspotsNow: () -> Unit = remember(viewModel, showSnackbar) {
+        { viewModel.triggerTrustedHotspotScanNow(showSnackbar) }
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val adaptiveSpec = remember(windowSizeClass, maxWidth, maxHeight) {
             AdaptiveLayoutSpec.from(
@@ -648,59 +616,40 @@ fun RelayGateApp(
                 popExitTransition = { fadeOut(animationSpec = tween(80)) }
             ) {
                 composable(ROUTE_GATEWAY) {
+                    val powerPosture by viewModel.powerPostureState.collectAsStateWithLifecycle()
+                    val dataPlaneEfficiency by viewModel.dataPlaneEfficiencyState.collectAsStateWithLifecycle()
                     if (isClientMode) {
                         val clientTunnelState by viewModel.clientTunnelState.collectAsStateWithLifecycle()
                         val autoTuningState by viewModel.autoTuningState.collectAsStateWithLifecycle()
                         val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
+                        val trustedHotspotState by viewModel.trustedHotspotState.collectAsStateWithLifecycle()
                         ClientModeDashboard(
                             clientState = clientTunnelState,
                             config = config,
-                            autoTuningState = autoTuningState,
                             clientPortSelection = config.clientPortSelection,
                             clientDataSettings = config.clientDataSettings,
-                            installedApps = installedApps,
                             hostRunning = isOnline,
                             lastSavedHostIp = config.lastClientHostIp,
                             lastSavedHttpPort = config.lastClientHttpPort,
                             lastSavedSocksPort = config.lastClientSocksPort,
                             lastSavedDnsPort = config.lastClientDnsPort,
-                            themeMode = config.themeMode,
-                            materialYouEnabled = config.materialYouEnabled,
-                            amoledDarkWhenSystem = config.amoledDarkWhenSystem,
-                            refreshRateMode = config.refreshRateMode,
                             onSelectRole = onSelectRole,
                             onScanHosts = onClientScanHosts,
                             onSelectHost = onClientSelectHost,
                             onToggleConnect = onClientToggleConnect,
+                            onStopBackgroundWatch = onClientStopBackgroundWatch,
                             onVerifyManualHost = onClientVerifyManualHost,
                             onUpdateClientPorts = onClientUpdatePorts,
-                            onSelectClientMtu = onClientSelectMtu,
-                            onSelectClientDataLimitMb = onClientSelectDataLimitMb,
-                            onToggleClientBlockIpv6 = onClientToggleBlockIpv6,
-                            onToggleClientBypassLan = onClientToggleBypassLan,
-                            onToggleClientAutoReconnect = onClientToggleAutoReconnect,
-                            onToggleClientQuicFailover = onClientToggleQuicFailover,
-                            onToggleClientMeteredDataSaver = onClientToggleMeteredDataSaver,
-                            onSelectClientSplitMode = onClientSelectSplitMode,
-                            onToggleClientSplitApp = viewModel::toggleClientSplitTunnelPackage,
-                            onClearClientSplitApps = onClientClearSplitApps,
-                            onLoadInstalledApps = viewModel::loadInstalledLaunchableApps,
                             onFlushClientDnsCache = onClientFlushDnsCache,
                             onResetClientStats = onClientResetStats,
-                            onOpenAndroidVpnSettings = onOpenVpnSettings,
-                            onSelectThemeMode = viewModel::setThemeMode,
-                            onToggleMaterialYou = viewModel::setMaterialYouEnabled,
-                            onToggleAmoledDarkWhenSystem = viewModel::setAmoledDarkWhenSystem,
-                            onSelectRefreshRateMode = viewModel::setRefreshRateMode,
-                            onToggleAutoTuning = onToggleAutoTuning,
-                            onSelectAutoTuningGoal = onSelectAutoTuningGoal,
-                            onToggleAutoTunePermissions = onToggleAutoTunePermissions,
-                            onGrantAllAutoTunePermissions = onGrantAllAutoTunePermissions,
-                            onRunAutoTuningNow = onRunAutoTuningNow,
+                            trustedHotspotState = trustedHotspotState,
+                            onOpenSettingsCategory = openSettingsCategory,
+                            powerPosture = powerPosture,
+                            dataPlaneEfficiency = dataPlaneEfficiency,
                             adaptiveSpec = adaptiveSpec
                         )
                     } else {
-                        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                        val staticUiState by viewModel.gatewayStaticUiState.collectAsStateWithLifecycle()
                         val memoryHealth by viewModel.memoryHealth.collectAsStateWithLifecycle()
                         val hotspotTopology by viewModel.hotspotTopology.collectAsStateWithLifecycle()
                         val proxyHealthState by viewModel.proxyHealthState.collectAsStateWithLifecycle()
@@ -710,7 +659,7 @@ fun RelayGateApp(
                         val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
                         val isIgnoringBatteryOptimizations by viewModel.isIgnoringBatteryOptimizations.collectAsStateWithLifecycle()
                         GatewayScreen(
-                            uiState = uiState,
+                            uiState = staticUiState,
                             memoryHealth = memoryHealth,
                             hotspotTopology = hotspotTopology,
                             proxyHealthState = proxyHealthState,
@@ -719,6 +668,9 @@ fun RelayGateApp(
                             autoTuningState = autoTuningState,
                             installedApps = installedApps,
                             isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                            liveMetricsFlow = viewModel.gatewayLiveMetricsState,
+                            powerPosture = powerPosture,
+                            dataPlaneEfficiency = dataPlaneEfficiency,
                             adaptiveSpec = adaptiveSpec,
                             onSelectRole = onSelectRole,
                             onToggleWifiDirect = onToggleWifiDirectWithPermission,
@@ -769,6 +721,7 @@ fun RelayGateApp(
                             onToggleZeroConfig = onToggleZeroConfig,
                             onOpenAutoConnectSheet = onOpenAutoConnectSheet,
                             onOpenDohProviders = openDohProviders,
+                            onOpenSettingsCategory = openSettingsCategory,
                             onShareConfig = onShareConfig,
                             onRefreshNetwork = onRefreshNetwork
                         )
@@ -796,7 +749,6 @@ fun RelayGateApp(
                     )
                 }
                 composable(ROUTE_DNS) {
-                    // Scoped collection: Audit Vault & live DNS telemetry only recompose Audit & DNS tab
                     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                     val auditUiState by viewModel.auditUiState.collectAsStateWithLifecycle()
                     DnsTrafficScreen(
@@ -871,6 +823,10 @@ fun RelayGateApp(
                     val upstreamVpnProbeState by viewModel.upstreamVpnProbeState.collectAsStateWithLifecycle()
                     val serviceReachabilityState by viewModel.serviceReachabilityState.collectAsStateWithLifecycle()
                     val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
+                    val trustedHotspotState by viewModel.trustedHotspotState.collectAsStateWithLifecycle()
+                    val clientTunnelState by viewModel.clientTunnelState.collectAsStateWithLifecycle()
+                    val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
+                    val isIgnoringBatteryOptimizations by viewModel.isIgnoringBatteryOptimizations.collectAsStateWithLifecycle()
                     ConfigScreen(
                         config = config,
                         interfaces = interfaces,
@@ -879,6 +835,11 @@ fun RelayGateApp(
                         upstreamVpnProbeState = upstreamVpnProbeState,
                         serviceReachabilityState = serviceReachabilityState,
                         isWifiDirectActive = wifiDirectState.isActive,
+                        clientTunnelState = clientTunnelState,
+                        installedApps = installedApps,
+                        isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                        initialCategory = pendingSettingsCategory,
+                        onConsumeInitialCategory = { pendingSettingsCategory = null },
                         adaptiveSpec = adaptiveSpec,
                         onSelectBindAddress = { ip ->
                             viewModel.setBindAddress(ip)
@@ -1002,6 +963,28 @@ fun RelayGateApp(
                                 onResult = showSnackbar
                             )
                         },
+                        trustedHotspotState = trustedHotspotState,
+                        onToggleTrustedHotspotAutoHandshake = onToggleTrustedHotspotAutoHandshake,
+                        onToggleTrustRelayGateDirectHotspots = onToggleTrustRelayGateDirectHotspots,
+                        onAddTrustedHotspot = onAddTrustedHotspot,
+                        onRemoveTrustedHotspot = onRemoveTrustedHotspot,
+                        onScanTrustedHotspotsNow = onScanTrustedHotspotsNow,
+                        onGrantTrustedHotspotWifiPermission = onGrantTrustedHotspotWifiPermission,
+                        onApproveTrustedHotspotVpnConsent = onApproveTrustedHotspotVpnConsent,
+                        onUpdateClientPorts = onClientUpdatePorts,
+                        onSelectClientMtu = onClientSelectMtu,
+                        onSelectClientDataLimitMb = onClientSelectDataLimitMb,
+                        onToggleClientBlockIpv6 = onClientToggleBlockIpv6,
+                        onToggleClientBypassLan = onClientToggleBypassLan,
+                        onToggleClientAutoReconnect = onClientToggleAutoReconnect,
+                        onToggleClientQuicFailover = onClientToggleQuicFailover,
+                        onToggleClientMeteredDataSaver = onClientToggleMeteredDataSaver,
+                        onSelectClientSplitMode = onClientSelectSplitMode,
+                        onToggleClientSplitApp = viewModel::toggleClientSplitTunnelPackage,
+                        onClearClientSplitApps = onClientClearSplitApps,
+                        onLoadInstalledApps = viewModel::loadInstalledLaunchableApps,
+                        onOpenAndroidVpnSettings = onOpenVpnSettings,
+                        onOpenBatterySettings = onOpenBatterySettings,
                         onShowMessage = showSnackbar
                     )
                 }
@@ -1094,219 +1077,42 @@ fun RelayGateApp(
             }
         }
 
+        val showTopBar = currentRoute != ROUTE_DOH_PROVIDERS &&
+            adaptiveSpec.navigationType != AdaptiveNavigationType.PERMANENT_DRAWER
+        val showBottomBar = currentRoute != ROUTE_DOH_PROVIDERS &&
+            adaptiveSpec.navigationType == AdaptiveNavigationType.BOTTOM_BAR
+
+        val scaffoldContentInsets = when {
+            !showTopBar -> WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical)
+            showBottomBar -> WindowInsets(0, 0, 0, 0)
+            else -> WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)
+        }
+
         val mainScaffold: @Composable () -> Unit = {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
                 containerColor = MaterialTheme.colorScheme.background,
-                contentWindowInsets = WindowInsets.safeDrawing,
+                contentWindowInsets = scaffoldContentInsets,
                 snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 topBar = {
-                    if (currentRoute != ROUTE_DOH_PROVIDERS && (isClientMode || adaptiveSpec.navigationType != AdaptiveNavigationType.PERMANENT_DRAWER)) {
-                        if (adaptiveSpec.useCompactTopBar) {
-                            // Compact landscape header maximizes vertical viewport height
-                            Surface(
-                                color = MaterialTheme.colorScheme.background,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .windowInsetsPadding(WindowInsets.statusBars)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = adaptiveSpec.horizontalPadding, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.app_name),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onBackground
-                                        )
-                                        TopBarLiveStatusPill(
-                                            viewModel = viewModel,
-                                            isClientMode = isClientMode,
-                                            isOnline = isOnline
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        CompactTopBarLanLabel(
-                                            viewModel = viewModel,
-                                            isClientMode = isClientMode
-                                        )
-                                        IconButton(
-                                            onClick = { showAppearanceSheet = true },
-                                            modifier = Modifier.testTag("topbar_appearance_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Palette,
-                                                contentDescription = stringResource(R.string.cd_open_appearance),
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (isClientMode) {
-                                            IconButton(
-                                                onClick = {
-                                                    navigateTo(if (currentRoute == ROUTE_GUIDE) ROUTE_GATEWAY else ROUTE_GUIDE)
-                                                },
-                                                modifier = Modifier.testTag("client_topbar_guide_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (currentRoute == ROUTE_GUIDE) Icons.Rounded.Close else Icons.Rounded.MenuBook,
-                                                    contentDescription = stringResource(
-                                                        if (currentRoute == ROUTE_GUIDE) R.string.cd_close_guide else R.string.cd_open_guide
-                                                    ),
-                                                    tint = MaterialTheme.colorScheme.secondary
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                CenterAlignedTopAppBar(
-                                    colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                                        containerColor = MaterialTheme.colorScheme.background,
-                                        titleContentColor = MaterialTheme.colorScheme.onBackground
-                                    ),
-                                    windowInsets = WindowInsets.statusBars,
-                                    navigationIcon = {
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = if (isClientMode) {
-                                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
-                                            } else {
-                                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-                                            },
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (isClientMode) {
-                                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
-                                                } else {
-                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
-                                                }
-                                            ),
-                                            modifier = Modifier
-                                                .padding(start = 12.dp)
-                                                .size(34.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.VpnKey,
-                                                    contentDescription = null,
-                                                    tint = if (isClientMode) {
-                                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                                    },
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-                                    },
-                                    title = {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Text(
-                                                text = stringResource(R.string.app_name),
-                                                style = MaterialTheme.typography.titleLarge,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            TopBarLiveStatusPill(
-                                                viewModel = viewModel,
-                                                isClientMode = isClientMode,
-                                                isOnline = isOnline
-                                            )
-                                        }
-                                    },
-                                    actions = {
-                                        IconButton(
-                                            onClick = { showAppearanceSheet = true },
-                                            modifier = Modifier.testTag("topbar_appearance_button")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Palette,
-                                                contentDescription = stringResource(R.string.cd_open_appearance),
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (isClientMode) {
-                                            IconButton(
-                                                onClick = {
-                                                    navigateTo(if (currentRoute == ROUTE_GUIDE) ROUTE_GATEWAY else ROUTE_GUIDE)
-                                                },
-                                                modifier = Modifier.testTag("client_topbar_guide_button")
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (currentRoute == ROUTE_GUIDE) Icons.Rounded.Close else Icons.Rounded.MenuBook,
-                                                    contentDescription = stringResource(
-                                                        if (currentRoute == ROUTE_GUIDE) R.string.cd_close_guide else R.string.cd_open_guide
-                                                    ),
-                                                    tint = MaterialTheme.colorScheme.secondary
-                                                )
-                                            }
-                                        }
-                                    }
-                                )
-                                HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                                )
-                            }
-                        }
+                    if (showTopBar) {
+                        RelayGateTopBar(
+                            viewModel = viewModel,
+                            adaptiveSpec = adaptiveSpec,
+                            isClientMode = isClientMode,
+                            isOnline = isOnline,
+                            onOpenAppearance = { showAppearanceSheet = true }
+                        )
                     }
                 },
                 bottomBar = {
-                    if (!isClientMode && adaptiveSpec.navigationType == AdaptiveNavigationType.BOTTOM_BAR) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                            )
-                            NavigationBar(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                tonalElevation = 0.dp,
-                                windowInsets = WindowInsets.navigationBars
-                            ) {
-                                navDestinations.forEach { dest ->
-                                    val selected = currentRoute == dest.route
-                                    NavigationBarItem(
-                                        selected = selected,
-                                        onClick = { navigateTo(dest.route) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                                contentDescription = stringResource(dest.labelRes)
-                                            )
-                                        },
-                                        label = {
-                                            Text(
-                                                text = stringResource(dest.labelRes),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        },
-                                        modifier = Modifier.testTag(dest.testTag),
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            selectedTextColor = MaterialTheme.colorScheme.primary,
-                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
-                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    )
-                                }
-                            }
-                        }
+                    if (showBottomBar) {
+                        RelayGateBottomBar(
+                            viewModel = viewModel,
+                            currentRoute = currentRoute,
+                            isClientMode = isClientMode,
+                            onNavigate = navigateTo
+                        )
                     }
                 }
             ) { innerPadding ->
@@ -1315,44 +1121,14 @@ fun RelayGateApp(
                         .fillMaxSize()
                         .padding(innerPadding)
                 ) {
-                    if (!isClientMode && adaptiveSpec.navigationType == AdaptiveNavigationType.NAVIGATION_RAIL) {
-                        NavigationRail(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .windowInsetsPadding(WindowInsets.navigationBars)
-                                .testTag("adaptive_navigation_rail")
-                        ) {
-                            navDestinations.forEach { dest ->
-                                val selected = currentRoute == dest.route
-                                NavigationRailItem(
-                                    selected = selected,
-                                    onClick = { navigateTo(dest.route) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                            contentDescription = stringResource(dest.labelRes)
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            text = stringResource(dest.labelRes),
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    },
-                                    modifier = Modifier.testTag(dest.testTag),
-                                    colors = NavigationRailItemDefaults.colors(
-                                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        selectedTextColor = MaterialTheme.colorScheme.primary,
-                                        indicatorColor = MaterialTheme.colorScheme.primaryContainer
-                                    )
-                                )
-                            }
-                        }
-                        VerticalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                    if (currentRoute != ROUTE_DOH_PROVIDERS &&
+                        adaptiveSpec.navigationType == AdaptiveNavigationType.NAVIGATION_RAIL
+                    ) {
+                        RelayGateNavigationRail(
+                            viewModel = viewModel,
+                            currentRoute = currentRoute,
+                            isClientMode = isClientMode,
+                            onNavigate = navigateTo
                         )
                     }
 
@@ -1363,82 +1139,21 @@ fun RelayGateApp(
             }
         }
 
-        if (!isClientMode && adaptiveSpec.navigationType == AdaptiveNavigationType.PERMANENT_DRAWER) {
+        if (currentRoute != ROUTE_DOH_PROVIDERS &&
+            adaptiveSpec.navigationType == AdaptiveNavigationType.PERMANENT_DRAWER
+        ) {
             PermanentNavigationDrawer(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("adaptive_permanent_drawer"),
                 drawerContent = {
-                    PermanentDrawerSheet(
-                        modifier = Modifier
-                            .width(248.dp)
-                            .fillMaxHeight(),
-                        drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        windowInsets = WindowInsets.safeDrawing
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 18.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.app_name),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.align(Alignment.CenterVertically)
-                                )
-                                ProtocolPill(
-                                    label = if (isOnline) "ONLINE" else "STANDBY",
-                                    containerColor = if (isOnline) {
-                                        MaterialTheme.colorScheme.primaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.surfaceContainerHigh
-                                    },
-                                    contentColor = if (isOnline) {
-                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    }
-                                )
-                            }
-                            PermanentDrawerLiveSubtitle(viewModel = viewModel)
-                        }
-                        HorizontalDivider(
-                            color = MaterialTheme.colorScheme.outlineVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        navDestinations.forEach { dest ->
-                            val selected = currentRoute == dest.route
-                            NavigationDrawerItem(
-                                selected = selected,
-                                onClick = { navigateTo(dest.route) },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = stringResource(dest.labelRes)
-                                    )
-                                },
-                                label = { Text(stringResource(dest.labelRes)) },
-                                modifier = Modifier
-                                    .padding(horizontal = 12.dp, vertical = 3.dp)
-                                    .testTag(dest.testTag),
-                                colors = NavigationDrawerItemDefaults.colors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    selectedTextColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            )
-                        }
-                    }
+                    RelayGatePermanentDrawerSheet(
+                        viewModel = viewModel,
+                        currentRoute = currentRoute,
+                        isClientMode = isClientMode,
+                        isOnline = isOnline,
+                        onNavigate = navigateTo
+                    )
                 }
             ) {
                 mainScaffold()
@@ -1448,207 +1163,23 @@ fun RelayGateApp(
         }
     }
 
-    if (showMemoryHealthDialog) {
-        val memoryHealth by viewModel.memoryHealth.collectAsStateWithLifecycle()
-        MemoryHealthDialog(
-            health = memoryHealth,
-            selectedBudgetMb = config.backpressureBudgetMb,
-            onSelectBudgetMb = { mb ->
-                viewModel.setBackpressureBudgetMb(mb)
-                showSnackbar("Relay backpressure buffer ceiling set to $mb MB")
-            },
-            onTrimNow = {
-                val summary = viewModel.trimMemoryNow()
-                showSnackbar(summary)
-            },
-            onDismiss = { showMemoryHealthDialog = false }
-        )
-    }
-
-    SpeedTestDialogHost(viewModel = viewModel)
-
-    if (showAutoConnectSheet) {
-        val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-        val hotspotTopology by viewModel.hotspotTopology.collectAsStateWithLifecycle()
-        val zeroConfigDiagnostics by viewModel.zeroConfigDiagnostics.collectAsStateWithLifecycle()
-        val proxyHealthState by viewModel.proxyHealthState.collectAsStateWithLifecycle()
-        val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
-        val lastClientSeen = remember(uiState.telemetry.clients) {
-            uiState.telemetry.clients
-                .filter { it.protocols.isNotEmpty() || it.totalBytes > 0L }
-                .maxByOrNull { it.lastSeenMillis }
-        }
-        AutoConnectStatusSheet(
-            config = config,
-            gatewayStatus = uiState.telemetry.status,
-            lanIp = uiState.displayLanIp,
-            vpnStatus = uiState.vpnStatus,
-            topology = hotspotTopology,
-            diagnosticSuite = zeroConfigDiagnostics,
-            proxyHealthState = proxyHealthState,
-            wifiDirectState = wifiDirectState,
-            lastClientSeen = lastClientSeen,
-            onToggleZeroConfig = { enabled ->
-                viewModel.setZeroConfigEnabled(enabled, showSnackbar)
-            },
-            onToggleBindOutboundToVpn = { enabled ->
-                viewModel.setBindOutboundToVpn(enabled)
-                showSnackbar(
-                    if (enabled) "Outbound proxy sockets pinned to active VPN"
-                    else "Outbound sockets use default system routing"
-                )
-            },
-            onToggleWpadMdns = viewModel::setWpadMdnsEnabled,
-            onToggleLocalProxyHealthMonitor = { enabled ->
-                viewModel.setLocalProxyHealthMonitorEnabled(enabled, showSnackbar)
-            },
-            onToggleLoopbackIsolation = { enabled ->
-                viewModel.setLoopbackIsolationEnabled(enabled, showSnackbar)
-            },
-            onToggleKillSwitch = { enabled ->
-                viewModel.setRequireVpnKillSwitch(enabled)
-                showSnackbar(
-                    if (enabled) "Kill Switch ON: hotspot blocked if VPN drops"
-                    else "Warn-Only Fail-Open ON: warns you while keeping connection alive"
-                )
-            },
-            onRunOneTapDiagnostics = {
-                viewModel.runOneTapZeroConfigDiagnostics()
-            },
-            onApplyDiagnosticFix = { fixAction ->
-                viewModel.applyDiagnosticFix(
-                    action = fixAction,
-                    onStartGateway = {
-                        if (GatewayTelemetryStore.telemetry.value.status != GatewayStatus.RUNNING) {
-                            onToggleGatewayWithPermission()
-                        }
-                    },
-                    onStartWifiDirect = {
-                        onToggleWifiDirectWithPermission(true)
-                    },
-                    onOpenHotspotSettings = onOpenHotspotSettings,
-                    onMessage = showSnackbar
-                )
-            },
-            onRecheckVpn = { viewModel.recheckVpnNow(showSnackbar) },
-            onOpenVpnSettings = onOpenVpnSettings,
-            onCopy = onCopyEndpoint,
-            onShareSetupLink = { url ->
-                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "RelayGate Auto-Connect Hotspot Setup")
-                    putExtra(
-                        Intent.EXTRA_TEXT,
-                        "Connect to the Wi-Fi hotspot and open this link for 1-tap proxy setup:\n$url"
-                    )
-                }
-                context.startActivity(Intent.createChooser(sendIntent, "Share Setup Portal Link"))
-            },
-            onDismiss = { showAutoConnectSheet = false }
-        )
-    }
-
-    if (showWifiDirectQrDialog) {
-        val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
-        if (wifiDirectState.isActive) {
-            WifiDirectJoinQrDialog(
-                ssid = wifiDirectState.ssid.orEmpty(),
-                passphrase = wifiDirectState.passphrase.orEmpty(),
-                gatewayIp = wifiDirectState.groupOwnerIp,
-                httpPort = config.httpPort,
-                onCopy = onCopyEndpoint,
-                onDismiss = { showWifiDirectQrDialog = false }
-            )
-        }
-    }
-
-    if (showAppearanceSheet) {
-        AppearanceQuickSheet(
-            themeMode = config.themeMode,
-            materialYouEnabled = config.materialYouEnabled,
-            amoledDarkWhenSystem = config.amoledDarkWhenSystem,
-            refreshRateMode = config.refreshRateMode,
-            onSelectThemeMode = viewModel::setThemeMode,
-            onToggleMaterialYou = viewModel::setMaterialYouEnabled,
-            onToggleAmoledDarkWhenSystem = viewModel::setAmoledDarkWhenSystem,
-            onSelectRefreshRateMode = viewModel::setRefreshRateMode,
-            onDismiss = { showAppearanceSheet = false }
-        )
-    }
-}
-
-@Composable
-private fun TopBarLiveStatusPill(
-    viewModel: GatewayViewModel,
-    isClientMode: Boolean,
-    isOnline: Boolean
-) {
-    if (isClientMode) {
-        val clientTunnelState by viewModel.clientTunnelState.collectAsStateWithLifecycle()
-        if (clientTunnelState.isConnected) {
-            val liveSpeed = clientTunnelState.currentDownBps + clientTunnelState.currentUpBps
-            ProtocolPill(
-                label = if (liveSpeed > 0L) formatRate(liveSpeed) else "CLIENT VPN",
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-            )
-        }
-    } else if (isOnline) {
-        val liveGatewaySpeed by viewModel.liveGatewaySpeedBpsState.collectAsStateWithLifecycle()
-        ProtocolPill(
-            label = if (liveGatewaySpeed > 0L) formatRate(liveGatewaySpeed) else "ONLINE",
-            containerColor = MaterialTheme.colorScheme.primaryContainer,
-            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-        )
-    }
-}
-
-@Composable
-private fun CompactTopBarLanLabel(
-    viewModel: GatewayViewModel,
-    isClientMode: Boolean
-) {
-    val label = if (isClientMode) {
-        val clientTunnelState by viewModel.clientTunnelState.collectAsStateWithLifecycle()
-        clientTunnelState.activeHost?.hostIp ?: "CLIENT MODE"
-    } else {
-        val displayLanIp by viewModel.displayLanIpState.collectAsStateWithLifecycle()
-        displayLanIp
-    }
-    Text(
-        text = label,
-        style = MaterialTheme.typography.labelMedium,
-        color = if (isClientMode) {
-            MaterialTheme.colorScheme.secondary
-        } else {
-            MaterialTheme.colorScheme.primary
-        }
+    RelayGateDialogsHost(
+        viewModel = viewModel,
+        context = context,
+        config = config,
+        showMemoryHealthDialog = showMemoryHealthDialog,
+        onDismissMemoryHealth = { showMemoryHealthDialog = false },
+        showAutoConnectSheet = showAutoConnectSheet,
+        onDismissAutoConnect = { showAutoConnectSheet = false },
+        showWifiDirectQrDialog = showWifiDirectQrDialog,
+        onDismissWifiDirectQr = { showWifiDirectQrDialog = false },
+        showAppearanceSheet = showAppearanceSheet,
+        onDismissAppearance = { showAppearanceSheet = false },
+        onToggleGatewayWithPermission = onToggleGatewayWithPermission,
+        onToggleWifiDirectWithPermission = onToggleWifiDirectWithPermission,
+        onOpenHotspotSettings = onOpenHotspotSettings,
+        onOpenVpnSettings = onOpenVpnSettings,
+        onCopyEndpoint = onCopyEndpoint,
+        showSnackbar = showSnackbar
     )
-}
-
-@Composable
-private fun PermanentDrawerLiveSubtitle(viewModel: GatewayViewModel) {
-    val displayLanIp by viewModel.displayLanIpState.collectAsStateWithLifecycle()
-    val activeConnections by viewModel.activeConnectionsCountState.collectAsStateWithLifecycle()
-    Text(
-        text = "LAN $displayLanIp • $activeConnections tunnels",
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-}
-
-@Composable
-private fun SpeedTestDialogHost(viewModel: GatewayViewModel) {
-    val speedTestState by viewModel.speedTestState.collectAsStateWithLifecycle()
-    if (speedTestState.isVisible) {
-        val gatewayProxyActive by viewModel.isGatewayProxyActiveForSpeedTest.collectAsStateWithLifecycle()
-        SpeedTestDialog(
-            state = speedTestState,
-            gatewayRunning = gatewayProxyActive,
-            onSelectRoute = viewModel::setSpeedTestRoute,
-            onStartTest = { viewModel.startSpeedTest() },
-            onCancelTest = viewModel::cancelSpeedTest,
-            onDismiss = viewModel::dismissSpeedTest
-        )
-    }
 }

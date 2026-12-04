@@ -216,4 +216,32 @@ class UpstreamSocketPoolManagerUnitTest {
         assertEquals(66, stats.hitRatePercent)
         assertEquals(2L, stats.evictedRouteChange)
     }
+
+    @Test
+    fun emptyFastPathMaintainsAccurateMissAndPopulationTransitions() {
+        val pool = UpstreamSocketPoolManager(
+            maxTotalConnections = 12,
+            maxPerOrigin = 4,
+            idleTtlMs = 20_000L
+        )
+        val key = UpstreamPoolKey("fast.example", 443, "direct")
+
+        // Empty fast-path operations return 0/null safely and track misses
+        assertEquals(0, pool.totalCount())
+        assertEquals(0, pool.trim(aggressive = false))
+        assertEquals(0, pool.invalidateAllOnNetworkChange())
+        assertEquals(0, pool.configure(12, 4, 20_000L))
+        assertNull(pool.borrow(key))
+        assertEquals(1L, pool.stats().misses)
+
+        // Release transitions poolEmpty=false so borrow succeeds immediately
+        val s1 = FakePooledSocket()
+        assertTrue(pool.release(key, s1, "9.9.9.9", false))
+        assertEquals(1, pool.totalCount())
+        assertSame(s1, pool.borrow(key)?.socket)
+        assertEquals(0, pool.totalCount())
+        assertNull(pool.borrow(key))
+        assertEquals(1L, pool.stats().hits)
+        assertEquals(2L, pool.stats().misses)
+    }
 }

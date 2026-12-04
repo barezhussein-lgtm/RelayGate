@@ -85,10 +85,13 @@ class DohResolver(
     )
 
     private val backgroundScope = CoroutineScope(SupervisorJob() + ProxyConcurrencyPools.controlPlaneDispatcher)
-    private val cache = ConcurrentHashMap<String, CacheEntry>()
-    private val hostAddressCache = ConcurrentHashMap<String, HostAddressCacheEntry>()
+    private val cache = BoundedTtlCache<String, CacheEntry>(MAX_CACHE_ENTRIES) { it.staleUntilMillis }
+    private val hostAddressCache = BoundedTtlCache<String, HostAddressCacheEntry>(MAX_CACHE_ENTRIES) { it.expiresAtMillis }
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<Result<DohResolution>?>>()
     private val endpointHealth = ConcurrentHashMap<String, EndpointHealth>()
+    private val healthProbePacket: ByteArray by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        DnsPacketParser.buildQueryPacket("cloudflare.com", DnsPacketParser.TYPE_A)
+    }
 
     internal var clockMillisProvider: () -> Long = { System.currentTimeMillis() }
     internal var singleQueryExecutor: (suspend (ByteArray, String) -> Result<DohResolution>)? = null
@@ -106,19 +109,37 @@ class DohResolver(
     }
 
     private fun parseNumericIpOrFallback(ip: String): InetAddress? {
-        val parts = ip.split('.')
-        if (parts.size == 4) {
+        val len = ip.length
+        if (len in 7..15) {
             val bytes = ByteArray(4)
+            var octetIdx = 0
+            var acc = 0
+            var digits = 0
             var valid = true
-            for (i in 0 until 4) {
-                val octet = parts[i].toIntOrNull()
-                if (octet == null || octet !in 0..255) {
+            for (i in 0 until len) {
+                val c = ip[i]
+                if (c == '.') {
+                    if (digits == 0 || octetIdx >= 3) {
+                        valid = false
+                        break
+                    }
+                    bytes[octetIdx++] = acc.toByte()
+                    acc = 0
+                    digits = 0
+                } else if (c in '0'..'9') {
+                    acc = acc * 10 + (c - '0')
+                    digits++
+                    if (acc > 255 || digits > 3) {
+                        valid = false
+                        break
+                    }
+                } else {
                     valid = false
                     break
                 }
-                bytes[i] = octet.toByte()
             }
-            if (valid) {
+            if (valid && octetIdx == 3 && digits > 0) {
+                bytes[3] = acc.toByte()
                 return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
             }
         }
@@ -220,7 +241,7 @@ class DohResolver(
     internal fun isHttpClientInitializedForTest(): Boolean = httpClientInitialized
 
     fun cacheSize(): Int {
-        return cache.size
+        return cache.size()
     }
 
     fun clearCache() {
@@ -230,29 +251,14 @@ class DohResolver(
     }
 
     /**
-     * Sheds expired DNS entries (and trims down to a lean footprint when [aggressive] is true),
-     * evicting earliest-expiring records first. Returns the number of entries evicted.
+     * Sheds expired DNS entries (and trims down to a lean footprint when [aggressive] is true)
+     * in O(1) LRU order without sorting. Returns the number of entries evicted.
      */
     fun trimCache(aggressive: Boolean): Int {
-        val before = cache.size + hostAddressCache.size
-        evictExpired()
+        val now = clockMillisProvider()
         val targetCap = if (aggressive) 64 else 256
-        if (cache.size > targetCap) {
-            val toDrop = cache.size - targetCap
-            cache.entries
-                .sortedBy { it.value.freshUntilMillis }
-                .take(toDrop)
-                .forEach { cache.remove(it.key) }
-        }
-        if (hostAddressCache.size > targetCap) {
-            val toDropHost = hostAddressCache.size - targetCap
-            hostAddressCache.entries
-                .sortedBy { it.value.expiresAtMillis }
-                .take(toDropHost)
-                .forEach { hostAddressCache.remove(it.key) }
-        }
-        val evicted = (before - (cache.size + hostAddressCache.size)).coerceAtLeast(0)
-        GatewayTelemetryStore.updateDnsCacheSize(cache.size)
+        val evicted = cache.trimTo(targetCap, now) + hostAddressCache.trimTo(targetCap, now)
+        GatewayTelemetryStore.updateDnsCacheSize(cache.size())
         return evicted
     }
 
@@ -282,8 +288,7 @@ class DohResolver(
     fun warmUpAsync() {
         backgroundScope.launch {
             runCatching {
-                val probe = DnsPacketParser.buildQueryPacket("cloudflare.com", DnsPacketParser.TYPE_A)
-                resolveWireQuery(probe, bypassCache = false)
+                resolveWireQuery(healthProbePacket, bypassCache = false)
             }
         }
     }
@@ -365,20 +370,25 @@ class DohResolver(
      */
     suspend fun benchmarkProviders(): List<DohBenchmarkItem> = coroutineScope {
         val builtIn = DohProvider.entries.filter { it != DohProvider.CUSTOM }
-        val probePacket = DnsPacketParser.buildQueryPacket("cloudflare.com", DnsPacketParser.TYPE_A)
+        val probePacket = healthProbePacket
 
         builtIn.map { provider ->
-            async(Dispatchers.IO) {
+            async(ProxyConcurrencyPools.controlPlaneDispatcher) {
                 val res = executeSingleHttpQuery(probePacket, provider.url)
                 res.fold(
                     onSuccess = { r ->
+                        val ok = r.parsed?.rcode == 0
+                        if (ok) {
+                            recordEndpointSuccess(provider.url)
+                        }
                         DohBenchmarkItem(
                             provider = provider,
                             latencyMs = r.latencyMs,
-                            success = (r.parsed?.rcode == 0)
+                            success = ok
                         )
                     },
                     onFailure = {
+                        recordEndpointFailure(provider.url)
                         DohBenchmarkItem(
                             provider = provider,
                             latencyMs = null,
@@ -401,14 +411,17 @@ class DohResolver(
     ): List<CustomDohBenchmarkItem> = coroutineScope {
         if (entries.isEmpty()) return@coroutineScope emptyList()
         updateCustomBootstrapIps(entries)
-        val probePacket = DnsPacketParser.buildQueryPacket("cloudflare.com", DnsPacketParser.TYPE_A)
+        val probePacket = healthProbePacket
 
         entries.map { entry ->
-            async(Dispatchers.IO) {
+            async(ProxyConcurrencyPools.controlPlaneDispatcher) {
                 val res = executeSingleHttpQuery(probePacket, entry.url)
                 res.fold(
                     onSuccess = { r ->
                         val ok = r.parsed?.rcode == 0
+                        if (ok) {
+                            recordEndpointSuccess(entry.url)
+                        }
                         CustomDohBenchmarkItem(
                             providerId = entry.id,
                             latencyMs = r.latencyMs,
@@ -417,6 +430,7 @@ class DohResolver(
                         )
                     },
                     onFailure = { err ->
+                        recordEndpointFailure(entry.url)
                         CustomDohBenchmarkItem(
                             providerId = entry.id,
                             latencyMs = null,
@@ -454,7 +468,7 @@ class DohResolver(
         val cacheKey = parsedQuery?.let { "${it.domain.lowercase()}:${it.qType}:$targetUrl" }
 
         if (!bypassCache && cacheKey != null) {
-            val cached = cache[cacheKey]
+            val cached = cache.get(cacheKey)
             val now = clockMillisProvider()
             if (cached != null) {
                 if (cached.freshUntilMillis > now) {
@@ -693,24 +707,18 @@ class DohResolver(
     }
 
     private fun putInCache(cacheKey: String, res: DohResolution) {
-        if (cache.size >= MAX_CACHE_ENTRIES) {
-            evictExpired()
-            if (cache.size >= MAX_CACHE_ENTRIES) {
-                cache.entries
-                    .sortedBy { it.value.freshUntilMillis }
-                    .take(128)
-                    .forEach { cache.remove(it.key) }
-            }
-        }
         val now = clockMillisProvider()
         val ttlMs = (res.parsed?.minTtlSeconds ?: 60L) * 1000L
-        cache[cacheKey] = CacheEntry(
-            responsePacket = res.responsePacket,
-            parsed = res.parsed,
-            freshUntilMillis = now + ttlMs,
-            staleUntilMillis = now + ttlMs + STALE_GRACE_MILLIS
+        cache.put(
+            cacheKey,
+            CacheEntry(
+                responsePacket = res.responsePacket,
+                parsed = res.parsed,
+                freshUntilMillis = now + ttlMs,
+                staleUntilMillis = now + ttlMs + STALE_GRACE_MILLIS
+            )
         )
-        GatewayTelemetryStore.updateDnsCacheSize(cache.size)
+        GatewayTelemetryStore.updateDnsCacheSize(cache.size())
     }
 
     /**
@@ -746,7 +754,7 @@ class DohResolver(
         val targetUrl = (overrideUrl ?: upstreamUrl).trim()
         val now = clockMillisProvider()
         val cacheKey = "${cleaned.lowercase()}|$targetUrl"
-        hostAddressCache[cacheKey]?.let { cached ->
+        hostAddressCache.get(cacheKey)?.let { cached ->
             if (cached.expiresAtMillis > now && cached.addresses.isNotEmpty()) {
                 return cached.addresses
             }
@@ -757,9 +765,7 @@ class DohResolver(
         val aParsed = aResult.getOrNull()?.parsed
         val ipv4List = aParsed?.answers?.filter { ProxySecurityGuard.isValidIpv4Literal(it) }.orEmpty()
         if (ipv4List.isNotEmpty()) {
-            val addrs = withContext(ProxyConcurrencyPools.controlPlaneDispatcher) {
-                ipv4List.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
-            }
+            val addrs = ipv4List.mapNotNull { ip -> parseNumericIpOrFallback(ip) }
             if (addrs.isNotEmpty()) {
                 putHostAddressCache(cacheKey, addrs, aParsed?.minTtlSeconds)
                 return addrs
@@ -772,9 +778,7 @@ class DohResolver(
         val aaaaParsed = aaaaResult.getOrNull()?.parsed
         val ipv6List = aaaaParsed?.answers?.filter { it.contains(':') }.orEmpty()
         if (ipv6List.isNotEmpty()) {
-            val addrs = withContext(ProxyConcurrencyPools.controlPlaneDispatcher) {
-                ipv6List.mapNotNull { ip -> runCatching { InetAddress.getByName(ip) }.getOrNull() }
-            }
+            val addrs = ipv6List.mapNotNull { ip -> parseNumericIpOrFallback(ip) }
             if (addrs.isNotEmpty()) {
                 putHostAddressCache(cacheKey, addrs, aaaaParsed?.minTtlSeconds)
                 return addrs
@@ -885,19 +889,13 @@ class DohResolver(
 
     private fun putHostAddressCache(key: String, addresses: List<InetAddress>, ttlSeconds: Long?) {
         val now = clockMillisProvider()
-        if (hostAddressCache.size >= MAX_CACHE_ENTRIES) {
-            val iter = hostAddressCache.entries.iterator()
-            while (iter.hasNext()) {
-                if (iter.next().value.expiresAtMillis <= now) iter.remove()
-            }
-            if (hostAddressCache.size >= MAX_CACHE_ENTRIES) {
-                hostAddressCache.keys.take(128).forEach { hostAddressCache.remove(it) }
-            }
-        }
         val ttlMs = (ttlSeconds ?: 60L).coerceIn(15L, 3600L) * 1000L
-        hostAddressCache[key] = HostAddressCacheEntry(
-            addresses = addresses,
-            expiresAtMillis = now + ttlMs
+        hostAddressCache.put(
+            key,
+            HostAddressCacheEntry(
+                addresses = addresses,
+                expiresAtMillis = now + ttlMs
+            )
         )
     }
 
@@ -956,18 +954,8 @@ class DohResolver(
 
     private fun evictExpired() {
         val now = clockMillisProvider()
-        val iterator = cache.entries.iterator()
-        while (iterator.hasNext()) {
-            if (iterator.next().value.staleUntilMillis <= now) {
-                iterator.remove()
-            }
-        }
-        val hostIter = hostAddressCache.entries.iterator()
-        while (hostIter.hasNext()) {
-            if (hostIter.next().value.expiresAtMillis <= now) {
-                hostIter.remove()
-            }
-        }
+        cache.evictExpired(now)
+        hostAddressCache.evictExpired(now)
     }
 
     private fun isIpLiteral(host: String): Boolean {
